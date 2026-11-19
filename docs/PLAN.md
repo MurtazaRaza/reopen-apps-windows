@@ -12,7 +12,35 @@ Each milestone ends with a check that can be run by hand on this PC.
 | M0 Scaffolding | Done 2026-11-19, except the icon (moved to M7, where the tray needs it). |
 | M1 Capture | Done 2026-11-19. 15 windows captured; all 15 matched an independent live reading. Not yet compared by eye against Alt-Tab and Task View. |
 | M2 Placement | Done 2026-11-19. Smoke test (`tests\smoke\place-only.ps1`) restores four scrambled windows to 0 px, with show state, stacking order and focus. Not verified: a real monitor change (unit tests only), and a real unfiltered restore on a full desktop (dry run only). |
-| M3 onward | Not started. |
+| M3 Virtual desktops | Done 2026-11-19. The spike passed: the internal interfaces work on build 26200. Smoke test (`tests\smoke\desktops.ps1`) moves three windows back to their desktops, re-adds a removed desktop, and switches the screen. Not verified: the automatic fall-back when the internal interfaces are missing (only the forced keyboard method was run), an Explorer restart mid-run, and a real unfiltered restore on a full desktop. |
+| M4 onward | Not started. |
+
+### Findings from M3 that later milestones must use
+
+- **The internal interfaces work here.** `IVirtualDesktopManagerInternal`
+  (`53F5CA0B-158F-4124-900C-057158060B27`) and `IApplicationViewCollection` answer on build
+  26200 with the 24H2 method order. Moving another process's window, switching (about 0.35 s),
+  adding and removing a desktop all work from a background process.
+- **The interface ID is the version check.** Microsoft changes the ID when the method table
+  changes, so the module asks for the one ID it knows and treats a refusal as "unknown build".
+  There is no build-number table. A new Windows build means adding a second set of
+  declarations in `vdesk_interfaces.h` and trying each in turn.
+- **The keyboard method cannot move a window that is already open.** `Win+Ctrl+Arrow` and
+  `Win+Ctrl+D` switch and add desktops (about 0.6 s per step), but hiding and re-showing a
+  window on another desktop leaves it where it was. So the fallback only helps M4, where the
+  screen is switched to a desktop before the apps that belong there are launched. With it,
+  `restore --place-only` leaves misplaced windows alone and says so.
+- **The shortcuts are ignored while an administrator window has focus.** The keyboard method
+  reports that as an error after a 2 s wait; it is not worked around.
+- **The registry trails the shell slightly.** After a desktop is added through the internal
+  interface, the controller waits for `VirtualDesktopIDs` to list it, because capture reads
+  desktops from the registry.
+- **A silent switch leaves focus behind.** After `SwitchDesktop`, keyboard focus stays with a
+  window on the desktop that was left. The restore gives focus to the saved foreground window
+  when it is on the new desktop, and to the shell otherwise. M4's orchestrator must do the
+  same after every switch.
+- **Removing a desktop moves its windows to the neighbour.** Used only by the debug command
+  and the smoke test's clean-up; a restore never removes a desktop.
 
 ### Findings from M2 that later milestones must use
 

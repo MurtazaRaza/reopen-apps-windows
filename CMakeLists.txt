@@ -28,10 +28,12 @@ add_library(reopener_core STATIC
     src/capture/process_info.cpp
     src/capture/window_enum.cpp
     src/capture/window_filter.cpp
+    src/restore/desktop_plan.cpp
     src/restore/layout.cpp
     src/restore/matcher.cpp
     src/restore/place_only.cpp
     src/restore/placer.cpp
+    src/vdesk/vdesk_controller.cpp
     src/vdesk/vdesk_reader.cpp
     src/shell/cli.cpp)
 target_include_directories(reopener_core PUBLIC src)
@@ -49,6 +51,7 @@ enable_testing()
 add_executable(reopener_tests
     tests/test_main.cpp
     tests/test_cmdline.cpp
+    tests/test_desktop_plan.cpp
     tests/test_geometry.cpp
     tests/test_layout.cpp
     tests/test_matcher.cpp

@@ -5,14 +5,17 @@
 
 #include "core/snapshot.h"
 #include "restore/layout.h"
+#include "vdesk/vdesk_controller.h"
 
 namespace reopener {
 
 struct PlaceOptions {
     bool dryRun = false;
     // When not empty, only saved windows whose title or executable name contains this text
-    // (case-insensitive) are touched, and they are not raised above other windows.
+    // (case-insensitive) are touched; they are not raised above other windows and the desktop
+    // on screen is left alone.
     std::string only;
+    DesktopMethod desktopMethod = DesktopMethod::Auto;
 };
 
 enum class PlaceStatus {
@@ -29,10 +32,14 @@ struct PlaceOutcome {
     size_t window = 0;  // index into that app's windows
     PlaceStatus status = PlaceStatus::NotOpen;
     PlacementTarget target;
-    std::string detail;        // why it failed, or what is off
-    bool adjusted = false;     // the saved rectangle was changed to fit the current display
-    bool wrongDesktop = false; // open, but on a different virtual desktop than saved
-    int liveDesktop = -1;
+    std::string detail;     // why it failed, or what is off
+    bool adjusted = false;  // the saved rectangle was changed to fit the current display
+
+    // Virtual desktops, as positions in the current desktop list. -1 when unknown.
+    int targetDesktop = -1;     // where it belongs; may be a desktop that had to be added
+    int liveDesktop = -1;       // where it was found
+    bool desktopMoved = false;  // it was moved (dry run: would be moved) between desktops
+    bool wrongDesktop = false;  // it is on another desktop than it belongs on and stays there
 };
 
 struct PlaceReport {
@@ -42,13 +49,19 @@ struct PlaceReport {
     bool focusRestored = false;
     bool focusFailed = false;  // tried to give focus back and Windows refused
 
+    DesktopMethod desktopMethod = DesktopMethod::None;  // the method that was in use
+    std::string desktopNote;       // why the internal method was not used; empty when it was
+    int desktopsCreated = 0;       // dry run: how many would be created
+    int switchedToDesktop = -1;    // position of the desktop it switched to (dry run: would)
+    std::string desktopError;      // adding or switching desktops failed
+
     size_t Count(PlaceStatus status) const;
 };
 
 const char* PlaceStatusName(PlaceStatus status);
 
-// Moves windows that are already open back to where the snapshot says they were. Launches
-// nothing and does not move windows between virtual desktops.
+// Moves windows that are already open back to where the snapshot says they were, including
+// onto the virtual desktop they were on. Launches nothing.
 // COM must be initialised on the calling thread.
 PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options);
 

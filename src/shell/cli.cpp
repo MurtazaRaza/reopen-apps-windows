@@ -18,6 +18,7 @@
 #include "core/strutil.h"
 #include "restore/layout.h"
 #include "restore/place_only.h"
+#include "vdesk/vdesk_controller.h"
 #include "vdesk/vdesk_reader.h"
 
 namespace reopener {
@@ -48,6 +49,8 @@ struct Options {
     bool placeOnly = false;
     bool dryRun = false;
     std::string only;
+    DesktopMethod desktopMethod = DesktopMethod::Auto;
+    std::vector<std::wstring> rest;  // words after the command
 };
 
 std::optional<Options> ParseOptions(const std::vector<std::wstring>& args) {
@@ -74,8 +77,19 @@ std::optional<Options> ParseOptions(const std::vector<std::wstring>& args) {
                 return std::nullopt;
             }
             options.only = ToUtf8(args[++i]);
+        } else if (arg == L"--desktop-method") {
+            const std::optional<DesktopMethod> method =
+                i + 1 < args.size() ? ParseDesktopMethod(ToUtf8(args[i + 1])) : std::nullopt;
+            if (!method) {
+                PrintError("--desktop-method needs one of: auto, internal, keyboard, none");
+                return std::nullopt;
+            }
+            options.desktopMethod = *method;
+            ++i;
         } else if (options.verb.empty()) {
             options.verb = arg;
+        } else if (options.verb == L"desktops") {
+            options.rest.push_back(arg);
         } else {
             PrintError("unexpected argument '{}'", ToUtf8(arg));
             return std::nullopt;
@@ -94,6 +108,8 @@ void PrintUsage() {
           "  list       Show the saved layout\n"
           "  restore    Put windows back where the saved layout says they were\n"
           "  windows    Debug: show every visible top-level window and whether it is kept\n"
+          "  desktops   Debug: show virtual desktops and the method used to change them; also\n"
+          "             'desktops move <title> <n>', 'switch <n>', 'create', 'remove <n>'\n"
           "\n"
           "Options:\n"
           "  --file <path>   Use this snapshot file instead of the default\n"
@@ -102,6 +118,8 @@ void PrintUsage() {
           "                  now; relaunching closed apps is not built yet)\n"
           "  --dry-run       restore: show what would happen and change nothing\n"
           "  --only <text>   restore: only windows whose title or app name contains <text>\n"
+          "  --desktop-method <auto|internal|keyboard|none>\n"
+          "                  restore, desktops: how virtual desktops are changed (default auto)\n"
           "  --all           windows: include invisible windows\n"
           "  --version       Print the version\n",
           REOPENER_VERSION);
@@ -289,6 +307,7 @@ int CommandRestore(const Options& options) {
     PlaceOptions placeOptions;
     placeOptions.dryRun = options.dryRun;
     placeOptions.only = options.only;
+    placeOptions.desktopMethod = options.desktopMethod;
     const PlaceReport report = RestorePlaceOnly(*saved, placeOptions);
 
     if (report.outcomes.empty()) {
@@ -299,20 +318,26 @@ int CommandRestore(const Options& options) {
 
     Print("  {:<10}  {:>4}  {:<20}  {:<44}  {}\n", "Result", "Desk", "App", "Title", "Target");
     bool anyWrongDesktop = false;
+    size_t desktopMoves = 0;
     for (const PlaceOutcome& o : report.outcomes) {
         const AppRecord& app = saved->apps[o.app];
         const WindowRecord& w = app.windows[o.window];
 
         std::string notes = DescribeTarget(o.target, report.monitors);
         if (o.adjusted) notes += "  [resized to fit this display]";
+        if (o.desktopMoved) {
+            notes += std::format("  [from desktop {}]", DesktopLabel(o.liveDesktop));
+            ++desktopMoves;
+        }
         if (o.wrongDesktop) {
-            notes += std::format("  [now on desktop {}]", DesktopLabel(o.liveDesktop));
+            notes += std::format("  [stays on desktop {}]", DesktopLabel(o.liveDesktop));
             anyWrongDesktop = true;
         }
         if (!o.detail.empty()) notes += "  (" + o.detail + ")";
 
         Print("  {:<10}  {:>4}  {:<20}  {:<44}  {}\n", PlaceStatusName(o.status),
-              DesktopLabel(w.desktop), Clip(FileName(app.exe), 20), Clip(w.title, 44), notes);
+              DesktopLabel(o.targetDesktop >= 0 ? o.targetDesktop : w.desktop),
+              Clip(FileName(app.exe), 20), Clip(w.title, 44), notes);
     }
 
     Print("\n");
@@ -320,7 +345,25 @@ int CommandRestore(const Options& options) {
         Print("Dry run: {} would move, {} already in place, {} not open, {} skipped.\n",
               report.Count(PlaceStatus::WouldMove), report.Count(PlaceStatus::InPlace),
               report.Count(PlaceStatus::NotOpen), report.Count(PlaceStatus::Elevated));
+        if (desktopMoves > 0) {
+            Print("{} of them would change virtual desktop.\n", desktopMoves);
+        }
+        if (report.desktopsCreated > 0) {
+            Print("{} virtual desktop(s) would be added.\n", report.desktopsCreated);
+        }
+        if (report.switchedToDesktop >= 0) {
+            Print("The screen would switch to desktop {}.\n", report.switchedToDesktop + 1);
+        }
     } else {
+        if (report.desktopsCreated > 0) {
+            Print("Added {} virtual desktop(s).\n", report.desktopsCreated);
+        }
+        if (desktopMoves > 0) {
+            Print("{} window(s) changed virtual desktop.\n", desktopMoves);
+        }
+        if (report.switchedToDesktop >= 0) {
+            Print("Switched to desktop {}.\n", report.switchedToDesktop + 1);
+        }
         Print("{} moved, {} already in place, {} not open, {} skipped, {} failed.{}{}\n",
               report.Count(PlaceStatus::Moved), report.Count(PlaceStatus::InPlace),
               report.Count(PlaceStatus::NotOpen), report.Count(PlaceStatus::Elevated),
@@ -331,11 +374,16 @@ int CommandRestore(const Options& options) {
             Print("Windows refused to give focus back to the window that had it.\n");
         }
     }
-    if (anyWrongDesktop) {
-        Print("Some windows are on a different virtual desktop than saved. Moving windows "
-              "between desktops is not built yet.\n");
+    if (!report.desktopError.empty()) Print("Virtual desktops: {}.\n", report.desktopError);
+    if (anyWrongDesktop && report.desktopMethod != DesktopMethod::Internal) {
+        Print("Some windows are on a different virtual desktop than saved and were left there: "
+              "the {} method cannot move windows that are already open{}.\n",
+              DesktopMethodName(report.desktopMethod),
+              report.desktopNote.empty() ? std::string() : " (" + report.desktopNote + ")");
     }
-    return report.Count(PlaceStatus::Failed) > 0 ? kExitFailure : kExitOk;
+    const bool failed =
+        report.Count(PlaceStatus::Failed) > 0 || (!options.dryRun && !report.desktopError.empty());
+    return failed ? kExitFailure : kExitOk;
 }
 
 int CommandWindows(const Options& options) {
@@ -354,6 +402,100 @@ int CommandWindows(const Options& options) {
     }
     Print("\n{} kept of {} top-level windows\n", kept, windows.size());
     return kExitOk;
+}
+
+// Debug surface for the virtual desktop controller:
+//   desktops                      show the method in use and the desktop list
+//   desktops move <title> <n>     move the first window whose title contains <title>
+//   desktops switch <n>
+//   desktops create
+//   desktops remove <n>
+int CommandDesktops(const Options& options) {
+    VirtualDesktopController controller(options.desktopMethod);
+    const std::vector<GUID> ids = controller.Desktops();
+    const std::optional<GUID> current = controller.Current();
+
+    const auto desktopArg = [&](size_t position) -> std::optional<GUID> {
+        if (position >= options.rest.size()) return std::nullopt;
+        const int n = _wtoi(options.rest[position].c_str());
+        if (n < 1 || n > static_cast<int>(ids.size())) return std::nullopt;
+        return ids[static_cast<size_t>(n - 1)];
+    };
+
+    if (options.rest.empty()) {
+        Print("Method: {}{}\n", DesktopMethodName(controller.Method()),
+              controller.Note().empty() ? std::string() : "  (" + controller.Note() + ")");
+        const DesktopState state = ReadDesktopState();
+        for (size_t i = 0; i < ids.size(); ++i) {
+            std::string name;
+            for (const DesktopInfo& d : state.desktops) {
+                if (IsEqualGUID(d.id, ids[i])) name = ToUtf8(d.name);
+            }
+            Print("  {}  {}{}{}\n", i + 1, ToUtf8(GuidToString(ids[i])),
+                  name.empty() ? std::string() : "  " + name,
+                  current && IsEqualGUID(*current, ids[i]) ? "  (current)" : "");
+        }
+        return kExitOk;
+    }
+
+    const std::wstring& action = options.rest[0];
+    std::string error;
+    if (action == L"move") {
+        const std::optional<GUID> target = desktopArg(2);
+        if (!target) {
+            PrintError("usage: desktops move <title text> <desktop number>");
+            return kExitUsage;
+        }
+        const std::string needle = ToLowerAscii(ToUtf8(options.rest[1]));
+        VirtualDesktopReader reader;
+        for (const LiveWindow& w : EnumerateTopLevelWindows(reader)) {
+            if (w.reject != Reject::None) continue;
+            if (ToLowerAscii(ToUtf8(w.facts.title)).find(needle) == std::string::npos) continue;
+            if (!controller.MoveWindow(w.hwnd, *target, &error)) {
+                PrintError("{}", error);
+                return kExitFailure;
+            }
+            Print("Moved '{}'\n", ToUtf8(w.facts.title));
+            return kExitOk;
+        }
+        PrintError("no window title contains '{}'", ToUtf8(options.rest[1]));
+        return kExitFailure;
+    }
+    if (action == L"switch") {
+        const std::optional<GUID> target = desktopArg(1);
+        if (!target) {
+            PrintError("usage: desktops switch <desktop number>");
+            return kExitUsage;
+        }
+        if (!controller.SwitchTo(*target, &error)) {
+            PrintError("{}", error);
+            return kExitFailure;
+        }
+        return kExitOk;
+    }
+    if (action == L"create") {
+        const std::optional<GUID> created = controller.CreateDesktop(&error);
+        if (!created) {
+            PrintError("{}", error);
+            return kExitFailure;
+        }
+        Print("Created {}\n", ToUtf8(GuidToString(*created)));
+        return kExitOk;
+    }
+    if (action == L"remove") {
+        const std::optional<GUID> target = desktopArg(1);
+        if (!target) {
+            PrintError("usage: desktops remove <desktop number>");
+            return kExitUsage;
+        }
+        if (!controller.RemoveDesktop(*target, &error)) {
+            PrintError("{}", error);
+            return kExitFailure;
+        }
+        return kExitOk;
+    }
+    PrintError("unknown desktops action '{}'", ToUtf8(action));
+    return kExitUsage;
 }
 
 }  // namespace
@@ -388,6 +530,8 @@ int RunCli(const std::vector<std::wstring>& args) {
         exitCode = CommandRestore(*options);
     } else if (options->verb == L"windows") {
         exitCode = CommandWindows(*options);
+    } else if (options->verb == L"desktops") {
+        exitCode = CommandDesktops(*options);
     } else {
         PrintError("unknown command '{}'. Run 'reopener --help'.", ToUtf8(options->verb));
     }

@@ -238,11 +238,14 @@ the calling process. So:
 
 - **Primary path:** the undocumented shell interfaces (`IVirtualDesktopManagerInternal`,
   `IApplicationViewCollection`). Their interface IDs and method tables change between Windows
-  builds, so the definitions live in a per-build table, isolated in one module. At startup the
-  module self-tests; if the running build is unknown or the test fails, it disables itself.
+  builds, and the ID changes whenever the table does, so the module asks the shell for the IDs
+  it has declarations for, isolated in one module. At startup it self-tests read-only: the
+  shell must answer to a known ID, and the desktop list it returns must be self-consistent and
+  match the registry. If either fails, the module disables itself.
 - **Fallback:** switch to the target desktop with synthesised `Win+Ctrl+Arrow` before launching
   the apps that belong there, so their windows are created on it. Slower and visibly flickery,
-  but uses only documented behaviour.
+  but uses only documented behaviour. It cannot move a window that is already open (measured in
+  M3), so such a window stays where it is and the summary says so.
 - **Last resort:** restore everything on the current desktop and say so in the summary.
 
 Desktops persist across reboots on Windows 11, so creating them is rarely needed. When it is,
@@ -416,7 +419,7 @@ for the risky ones.
 
 | # | Assumption | If wrong |
 |---|---|---|
-| 1 | The internal virtual-desktop interfaces for build 26200 can be taken from maintained open-source references and work here. | Use the keyboard fallback (5.5). |
+| 1 | **Confirmed 2026-11-19 (M3).** The internal virtual-desktop interfaces for build 26200 can be taken from maintained open-source references and work here. | Use the keyboard fallback (5.5). |
 | 2 | `chrome.exe --restore-last-session` restores all windows per profile after a clean shutdown, including when a background Chrome process is already running. | Require Chrome's "continue where you left off" setting, or ship a small companion extension. |
 | 3 | Cursor's `storage.json` has the VS Code `windowsState` shape. | Parse folders from titles and recent-workspaces data instead. |
 | 4 | A Hub-launched Unity editor relaunched directly with only `-projectPath` opens licensed and normally. | Launch through the Hub's command line. |

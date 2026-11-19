@@ -16,6 +16,15 @@ struct DesktopInfo {
 };
 
 std::wstring GuidToString(const GUID& guid);
+std::optional<GUID> ParseGuid(const std::wstring& text);  // accepts the "{...}" form
+
+// What the shell has written to the registry about the user's desktops. With a single desktop
+// that was never added to, the list is empty and current is unset.
+struct DesktopState {
+    std::vector<DesktopInfo> desktops;  // Task View order
+    std::optional<GUID> current;
+};
+DesktopState ReadDesktopState();
 
 // Read-only view of virtual desktops, using only documented surfaces: IVirtualDesktopManager
 // for per-window queries and the shell's registry state for the ordered desktop list.

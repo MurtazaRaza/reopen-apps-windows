@@ -55,6 +55,33 @@ std::wstring GuidToString(const GUID& guid) {
     return n > 1 ? std::wstring(buffer, static_cast<size_t>(n - 1)) : std::wstring();
 }
 
+std::optional<GUID> ParseGuid(const std::wstring& text) {
+    GUID id{};
+    if (FAILED(CLSIDFromString(text.c_str(), &id))) return std::nullopt;
+    return id;
+}
+
+DesktopState ReadDesktopState() {
+    DesktopState state;
+    const std::vector<BYTE> ids = ReadBinaryValue(kVirtualDesktopsKey, L"VirtualDesktopIDs");
+    for (size_t offset = 0; offset + sizeof(GUID) <= ids.size(); offset += sizeof(GUID)) {
+        DesktopInfo info;
+        std::memcpy(&info.id, ids.data() + offset, sizeof(GUID));
+        const std::wstring nameKey =
+            std::wstring(kVirtualDesktopsKey) + L"\\Desktops\\" + GuidToString(info.id);
+        info.name = ReadStringValue(nameKey, L"Name");
+        state.desktops.push_back(std::move(info));
+    }
+
+    const std::vector<BYTE> current = ReadBinaryValue(kVirtualDesktopsKey, L"CurrentVirtualDesktop");
+    if (current.size() == sizeof(GUID)) {
+        GUID id;
+        std::memcpy(&id, current.data(), sizeof(GUID));
+        state.current = id;
+    }
+    return state;
+}
+
 VirtualDesktopReader::VirtualDesktopReader() {
     const HRESULT hr = CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL,
                                         IID_PPV_ARGS(&manager_));
@@ -70,22 +97,9 @@ VirtualDesktopReader::~VirtualDesktopReader() {
 }
 
 void VirtualDesktopReader::LoadFromRegistry() {
-    const std::vector<BYTE> ids = ReadBinaryValue(kVirtualDesktopsKey, L"VirtualDesktopIDs");
-    for (size_t offset = 0; offset + sizeof(GUID) <= ids.size(); offset += sizeof(GUID)) {
-        DesktopInfo info;
-        std::memcpy(&info.id, ids.data() + offset, sizeof(GUID));
-        const std::wstring nameKey =
-            std::wstring(kVirtualDesktopsKey) + L"\\Desktops\\" + GuidToString(info.id);
-        info.name = ReadStringValue(nameKey, L"Name");
-        desktops_.push_back(std::move(info));
-    }
-
-    const std::vector<BYTE> current = ReadBinaryValue(kVirtualDesktopsKey, L"CurrentVirtualDesktop");
-    if (current.size() == sizeof(GUID)) {
-        GUID id;
-        std::memcpy(&id, current.data(), sizeof(GUID));
-        current_ = id;
-    }
+    DesktopState state = ReadDesktopState();
+    desktops_ = std::move(state.desktops);
+    current_ = state.current;
 }
 
 std::optional<GUID> VirtualDesktopReader::WindowDesktop(HWND hwnd) const {
