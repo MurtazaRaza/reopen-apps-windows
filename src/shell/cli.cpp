@@ -1,0 +1,292 @@
+#include "shell/cli.h"
+
+#include <windows.h>
+
+#include <objbase.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <format>
+#include <optional>
+
+#include "capture/capture.h"
+#include "capture/window_enum.h"
+#include "core/log.h"
+#include "core/paths.h"
+#include "core/snapshot.h"
+#include "core/strutil.h"
+#include "vdesk/vdesk_reader.h"
+
+namespace reopener {
+
+namespace {
+
+constexpr int kExitOk = 0;
+constexpr int kExitFailure = 1;
+constexpr int kExitUsage = 2;
+
+template <class... Args>
+void Print(std::format_string<Args...> fmt, Args&&... args) {
+    const std::string text = std::format(fmt, std::forward<Args>(args)...);
+    std::fwrite(text.data(), 1, text.size(), stdout);
+}
+
+template <class... Args>
+void PrintError(std::format_string<Args...> fmt, Args&&... args) {
+    const std::string text = "reopener: " + std::format(fmt, std::forward<Args>(args)...) + "\n";
+    std::fwrite(text.data(), 1, text.size(), stderr);
+}
+
+struct Options {
+    std::wstring verb;
+    std::optional<std::filesystem::path> file;
+    bool verbose = false;
+    bool all = false;
+};
+
+std::optional<Options> ParseOptions(const std::vector<std::wstring>& args) {
+    Options options;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& arg = args[i];
+        if (arg == L"--file") {
+            if (i + 1 >= args.size()) {
+                PrintError("--file needs a path");
+                return std::nullopt;
+            }
+            options.file = std::filesystem::path(args[++i]);
+        } else if (arg == L"--verbose" || arg == L"-v") {
+            options.verbose = true;
+        } else if (arg == L"--all") {
+            options.all = true;
+        } else if (options.verb.empty()) {
+            options.verb = arg;
+        } else {
+            PrintError("unexpected argument '{}'", ToUtf8(arg));
+            return std::nullopt;
+        }
+    }
+    return options;
+}
+
+void PrintUsage() {
+    Print("Reopener {}\n"
+          "\n"
+          "Usage: reopener <command> [options]\n"
+          "\n"
+          "Commands:\n"
+          "  save       Capture the current window layout\n"
+          "  list       Show the saved layout\n"
+          "  windows    Debug: show every visible top-level window and whether it is kept\n"
+          "\n"
+          "Options:\n"
+          "  --file <path>   Use this snapshot file instead of the default\n"
+          "  --verbose, -v   list: also show how each app would be relaunched\n"
+          "  --all           windows: include invisible windows\n"
+          "  --version       Print the version\n",
+          REOPENER_VERSION);
+}
+
+// Keeps a second save or restore from running at the same time.
+class OperationLock {
+public:
+    OperationLock() {
+        mutex_ = CreateMutexW(nullptr, FALSE, L"Local\\Reopener.Operation");
+        if (mutex_) {
+            const DWORD wait = WaitForSingleObject(mutex_, 0);
+            held_ = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+        }
+    }
+    ~OperationLock() {
+        if (mutex_) {
+            if (held_) ReleaseMutex(mutex_);
+            CloseHandle(mutex_);
+        }
+    }
+    OperationLock(const OperationLock&) = delete;
+    OperationLock& operator=(const OperationLock&) = delete;
+    bool Held() const { return held_; }
+
+private:
+    HANDLE mutex_ = nullptr;
+    bool held_ = false;
+};
+
+std::string FileName(const std::string& path) {
+    const size_t slash = path.find_last_of("\\/");
+    return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+std::string Clip(const std::string& utf8, size_t maxChars) {
+    return ToUtf8(Truncate(ToWide(utf8), maxChars));
+}
+
+std::string DesktopLabel(int index) {
+    return index >= 0 ? std::to_string(index + 1) : std::string("?");
+}
+
+const char* ShortState(const WindowRecord& w) {
+    switch (w.show) {
+        case ShowState::Minimized: return w.restoreToMaximized ? "min>max" : "min";
+        case ShowState::Maximized: return "max";
+        case ShowState::Normal: return w.snapRect ? "snapped" : "normal";
+    }
+    return "?";
+}
+
+int CommandSave(const Options& options) {
+    OperationLock lock;
+    if (!lock.Held()) {
+        PrintError("another save or restore is already running");
+        return kExitFailure;
+    }
+
+    const std::filesystem::path path = options.file.value_or(SnapshotPath());
+    const Snapshot snapshot = CaptureSnapshot();
+
+    std::string error;
+    if (!SaveSnapshot(path, snapshot, &error)) {
+        PrintError("{}", error);
+        log::Error("save failed: {}", error);
+        return kExitFailure;
+    }
+
+    Print("Saved {} windows from {} apps across {} desktop(s) to {}\n", snapshot.WindowCount(),
+          snapshot.apps.size(), snapshot.desktops.size(), ToUtf8(path.wstring()));
+    return kExitOk;
+}
+
+int CommandList(const Options& options) {
+    const std::filesystem::path path = options.file.value_or(SnapshotPath());
+    std::string error;
+    const std::optional<Snapshot> loaded = LoadSnapshot(path, &error);
+    if (!loaded) {
+        PrintError("{} ({})", error, ToUtf8(path.wstring()));
+        return kExitFailure;
+    }
+    const Snapshot& s = *loaded;
+
+    Print("Captured {}  Windows build {}  pending: {}\n\n", s.capturedAt, s.windowsBuild,
+          s.pending ? "yes" : "no");
+
+    Print("Monitors\n");
+    for (size_t i = 0; i < s.monitors.size(); ++i) {
+        const MonitorRecord& m = s.monitors[i];
+        Print("  {}  {}x{} at ({},{})  {}%{}{}\n", i, m.bounds.Width(), m.bounds.Height(),
+              m.bounds.left, m.bounds.top, m.dpi * 100 / 96, m.primary ? "  primary" : "",
+              m.name.empty() ? std::string() : "  " + m.name);
+    }
+
+    Print("\nDesktops\n");
+    for (const DesktopRecord& d : s.desktops) {
+        Print("  {}{}{}\n", d.index + 1, d.name.empty() ? std::string() : "  " + d.name,
+              d.index == s.currentDesktop ? "  (current)" : "");
+    }
+
+    struct Row {
+        const AppRecord* app;
+        const WindowRecord* window;
+    };
+    std::vector<Row> rows;
+    for (const AppRecord& app : s.apps) {
+        for (const WindowRecord& w : app.windows) rows.push_back(Row{&app, &w});
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const Row& a, const Row& b) { return a.window->z < b.window->z; });
+
+    Print("\nWindows ({} in {} apps, front to back)\n", rows.size(), s.apps.size());
+    Print("  {:>2}  {:>4}  {:<7}  {:>13}  {:>9}  {:<22}  {}\n", "#", "Desk", "State", "Position",
+          "Size", "App", "Title");
+    for (const Row& row : rows) {
+        const WindowRecord& w = *row.window;
+        const Rect r = w.snapRect.value_or(w.normalRect);
+        std::string app = Clip(FileName(row.app->exe), 22);
+        if (app.empty()) app = row.app->aumid.empty() ? "(unknown)" : Clip(row.app->aumid, 22);
+        Print("  {:>2}  {:>4}  {:<7}  {:>13}  {:>9}  {:<22}  {}{}{}\n", w.z, DesktopLabel(w.desktop),
+              ShortState(w), std::format("{},{}", r.left, r.top),
+              std::format("{}x{}", r.Width(), r.Height()), app, Clip(w.title, 60),
+              row.app->elevated ? "  [elevated]" : "", w.foreground ? "  [active]" : "");
+    }
+
+    if (options.verbose) {
+        Print("\nApps\n");
+        for (const AppRecord& app : s.apps) {
+            Print("  {}\n", app.exe.empty() ? "(executable unknown)" : app.exe);
+            if (!app.aumid.empty()) Print("    app id:   {}\n", app.aumid);
+            if (!app.launch.known) {
+                Print("    args:     (could not be read)\n");
+            } else {
+                std::string joined;
+                for (const std::string& arg : app.launch.args) {
+                    if (!joined.empty()) joined += ' ';
+                    joined += arg.find(' ') == std::string::npos ? arg : '"' + arg + '"';
+                }
+                Print("    args:     {}\n", joined.empty() ? "(none)" : joined);
+                if (app.launch.droppedArgs > 0) {
+                    Print("    removed:  {} secret-looking argument(s)\n", app.launch.droppedArgs);
+                }
+            }
+            if (!app.launch.cwd.empty()) Print("    cwd:      {}\n", app.launch.cwd);
+            Print("    windows:  {}{}\n", app.windows.size(), app.elevated ? "  [elevated]" : "");
+        }
+    }
+    return kExitOk;
+}
+
+int CommandWindows(const Options& options) {
+    VirtualDesktopReader desktops;
+    const std::vector<LiveWindow> windows = EnumerateTopLevelWindows(desktops);
+
+    int kept = 0;
+    Print("{:<24}  {:>6}  {:>4}  {:<34}  {}\n", "Verdict", "PID", "Desk", "Class", "Title");
+    for (const LiveWindow& w : windows) {
+        if (!w.facts.visible && !options.all) continue;
+        if (w.reject == Reject::None) ++kept;
+        const int desktop = w.desktop ? desktops.IndexOf(*w.desktop) : -1;
+        Print("{:<24}  {:>6}  {:>4}  {:<34}  {}\n", RejectName(w.reject), w.pid,
+              w.desktop ? DesktopLabel(desktop) : std::string("-"),
+              ToUtf8(Truncate(w.facts.cls, 34)), ToUtf8(Truncate(w.facts.title, 60)));
+    }
+    Print("\n{} kept of {} top-level windows\n", kept, windows.size());
+    return kExitOk;
+}
+
+}  // namespace
+
+int RunCli(const std::vector<std::wstring>& args) {
+    if (args.empty() || args[0] == L"--help" || args[0] == L"-h" || args[0] == L"help") {
+        PrintUsage();
+        return args.empty() ? kExitUsage : kExitOk;
+    }
+    if (args[0] == L"--version") {
+        Print("reopener {}\n", REOPENER_VERSION);
+        return kExitOk;
+    }
+
+    const std::optional<Options> options = ParseOptions(args);
+    if (!options) return kExitUsage;
+
+    log::Init(LogDir());
+
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(com)) {
+        PrintError("could not initialise COM (0x{:08x})", static_cast<unsigned>(com));
+        return kExitFailure;
+    }
+
+    int exitCode = kExitUsage;
+    if (options->verb == L"save") {
+        exitCode = CommandSave(*options);
+    } else if (options->verb == L"list") {
+        exitCode = CommandList(*options);
+    } else if (options->verb == L"windows") {
+        exitCode = CommandWindows(*options);
+    } else {
+        PrintError("unknown command '{}'. Run 'reopener --help'.", ToUtf8(options->verb));
+    }
+
+    CoUninitialize();
+    return exitCode;
+}
+
+}  // namespace reopener
