@@ -11,7 +11,28 @@ Each milestone ends with a check that can be run by hand on this PC.
 |---|---|
 | M0 Scaffolding | Done 2026-11-19, except the icon (moved to M7, where the tray needs it). |
 | M1 Capture | Done 2026-11-19. 15 windows captured; all 15 matched an independent live reading. Not yet compared by eye against Alt-Tab and Task View. |
-| M2 onward | Not started. |
+| M2 Placement | Done 2026-11-19. Smoke test (`tests\smoke\place-only.ps1`) restores four scrambled windows to 0 px, with show state, stacking order and focus. Not verified: a real monitor change (unit tests only), and a real unfiltered restore on a full desktop (dry run only). |
+| M3 onward | Not started. |
+
+### Findings from M2 that later milestones must use
+
+- **A background process cannot raise windows the obvious way.** `SetWindowPos(HWND_TOP)` from
+  a process that is not in the foreground returns success and does nothing, with or without
+  activation. Measured on build 26200. Two calls are honoured: placing a window directly
+  behind another, and toggling always-on-top on and off. `RestoreZOrder` uses only those.
+  Reopener is never the foreground process at sign-in, so M4 and M6 depend on this.
+- **Giving focus back works from the background.** `ActivateWindow` falls back to injecting a
+  zero-distance mouse move, which satisfies the rule that only the process with the most
+  recent input may change the foreground window. The smoke test confirms focus returns; it
+  does not show whether the fallback was needed.
+- **Maximising a window from another process does not activate it.** Placement therefore does
+  not disturb focus by itself; the focus step at the end is the only thing that changes it.
+- **The settle-and-reapply pass exists but has not been exercised.** Every test window landed
+  exactly on the first attempt. It will matter for freshly launched apps in M4.
+- **The elevated-window skip path has not run live.** Task Manager was already in place in
+  every run, so it was reported as such before the elevation check.
+- **`Start-Process -WindowStyle Hidden` hides the child's first window too.** Test scripts that
+  spawn windows must hide the console with powershell's own `-WindowStyle Hidden` argument.
 
 ### Findings from M1 that later milestones must use
 

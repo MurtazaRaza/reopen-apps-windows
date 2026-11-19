@@ -16,6 +16,8 @@
 #include "core/paths.h"
 #include "core/snapshot.h"
 #include "core/strutil.h"
+#include "restore/layout.h"
+#include "restore/place_only.h"
 #include "vdesk/vdesk_reader.h"
 
 namespace reopener {
@@ -43,6 +45,9 @@ struct Options {
     std::optional<std::filesystem::path> file;
     bool verbose = false;
     bool all = false;
+    bool placeOnly = false;
+    bool dryRun = false;
+    std::string only;
 };
 
 std::optional<Options> ParseOptions(const std::vector<std::wstring>& args) {
@@ -59,6 +64,16 @@ std::optional<Options> ParseOptions(const std::vector<std::wstring>& args) {
             options.verbose = true;
         } else if (arg == L"--all") {
             options.all = true;
+        } else if (arg == L"--place-only") {
+            options.placeOnly = true;
+        } else if (arg == L"--dry-run") {
+            options.dryRun = true;
+        } else if (arg == L"--only") {
+            if (i + 1 >= args.size()) {
+                PrintError("--only needs some text to match");
+                return std::nullopt;
+            }
+            options.only = ToUtf8(args[++i]);
         } else if (options.verb.empty()) {
             options.verb = arg;
         } else {
@@ -77,11 +92,16 @@ void PrintUsage() {
           "Commands:\n"
           "  save       Capture the current window layout\n"
           "  list       Show the saved layout\n"
+          "  restore    Put windows back where the saved layout says they were\n"
           "  windows    Debug: show every visible top-level window and whether it is kept\n"
           "\n"
           "Options:\n"
           "  --file <path>   Use this snapshot file instead of the default\n"
           "  --verbose, -v   list: also show how each app would be relaunched\n"
+          "  --place-only    restore: only move windows that are already open (required for\n"
+          "                  now; relaunching closed apps is not built yet)\n"
+          "  --dry-run       restore: show what would happen and change nothing\n"
+          "  --only <text>   restore: only windows whose title or app name contains <text>\n"
           "  --all           windows: include invisible windows\n"
           "  --version       Print the version\n",
           REOPENER_VERSION);
@@ -233,6 +253,91 @@ int CommandList(const Options& options) {
     return kExitOk;
 }
 
+std::string DescribeTarget(const PlacementTarget& target,
+                           const std::vector<MonitorRecord>& monitors) {
+    switch (target.show) {
+        case ShowState::Minimized: return target.restoreToMaximized ? "min>max" : "min";
+        case ShowState::Maximized: return "max";
+        case ShowState::Normal: break;
+    }
+    const Rect r = VisibleRect(target, monitors);
+    return std::format("{},{} {}x{}{}", r.left, r.top, r.Width(), r.Height(),
+                       target.snapRect ? " snapped" : "");
+}
+
+int CommandRestore(const Options& options) {
+    if (!options.placeOnly) {
+        PrintError("relaunching closed apps is not built yet; use 'restore --place-only' to move "
+                   "the windows that are open");
+        return kExitUsage;
+    }
+
+    const std::filesystem::path path = options.file.value_or(SnapshotPath());
+    std::string error;
+    const std::optional<Snapshot> saved = LoadSnapshot(path, &error);
+    if (!saved) {
+        PrintError("{} ({})", error, ToUtf8(path.wstring()));
+        return kExitFailure;
+    }
+
+    OperationLock lock;
+    if (!lock.Held()) {
+        PrintError("another save or restore is already running");
+        return kExitFailure;
+    }
+
+    PlaceOptions placeOptions;
+    placeOptions.dryRun = options.dryRun;
+    placeOptions.only = options.only;
+    const PlaceReport report = RestorePlaceOnly(*saved, placeOptions);
+
+    if (report.outcomes.empty()) {
+        Print("No saved windows{}.\n",
+              options.only.empty() ? std::string() : " match '" + options.only + "'");
+        return kExitOk;
+    }
+
+    Print("  {:<10}  {:>4}  {:<20}  {:<44}  {}\n", "Result", "Desk", "App", "Title", "Target");
+    bool anyWrongDesktop = false;
+    for (const PlaceOutcome& o : report.outcomes) {
+        const AppRecord& app = saved->apps[o.app];
+        const WindowRecord& w = app.windows[o.window];
+
+        std::string notes = DescribeTarget(o.target, report.monitors);
+        if (o.adjusted) notes += "  [resized to fit this display]";
+        if (o.wrongDesktop) {
+            notes += std::format("  [now on desktop {}]", DesktopLabel(o.liveDesktop));
+            anyWrongDesktop = true;
+        }
+        if (!o.detail.empty()) notes += "  (" + o.detail + ")";
+
+        Print("  {:<10}  {:>4}  {:<20}  {:<44}  {}\n", PlaceStatusName(o.status),
+              DesktopLabel(w.desktop), Clip(FileName(app.exe), 20), Clip(w.title, 44), notes);
+    }
+
+    Print("\n");
+    if (options.dryRun) {
+        Print("Dry run: {} would move, {} already in place, {} not open, {} skipped.\n",
+              report.Count(PlaceStatus::WouldMove), report.Count(PlaceStatus::InPlace),
+              report.Count(PlaceStatus::NotOpen), report.Count(PlaceStatus::Elevated));
+    } else {
+        Print("{} moved, {} already in place, {} not open, {} skipped, {} failed.{}{}\n",
+              report.Count(PlaceStatus::Moved), report.Count(PlaceStatus::InPlace),
+              report.Count(PlaceStatus::NotOpen), report.Count(PlaceStatus::Elevated),
+              report.Count(PlaceStatus::Failed),
+              report.zOrderRestored ? " Stacking order restored." : "",
+              report.focusRestored ? " Focus restored." : "");
+        if (report.focusFailed) {
+            Print("Windows refused to give focus back to the window that had it.\n");
+        }
+    }
+    if (anyWrongDesktop) {
+        Print("Some windows are on a different virtual desktop than saved. Moving windows "
+              "between desktops is not built yet.\n");
+    }
+    return report.Count(PlaceStatus::Failed) > 0 ? kExitFailure : kExitOk;
+}
+
 int CommandWindows(const Options& options) {
     VirtualDesktopReader desktops;
     const std::vector<LiveWindow> windows = EnumerateTopLevelWindows(desktops);
@@ -279,6 +384,8 @@ int RunCli(const std::vector<std::wstring>& args) {
         exitCode = CommandSave(*options);
     } else if (options->verb == L"list") {
         exitCode = CommandList(*options);
+    } else if (options->verb == L"restore") {
+        exitCode = CommandRestore(*options);
     } else if (options->verb == L"windows") {
         exitCode = CommandWindows(*options);
     } else {

@@ -17,6 +17,7 @@ add_compile_options(/W4 /permissive- /utf-8 /EHsc)
 
 add_library(reopener_core STATIC
     src/core/cmdline.cpp
+    src/core/geometry.cpp
     src/core/log.cpp
     src/core/paths.cpp
     src/core/snapshot.cpp
@@ -27,6 +28,10 @@ add_library(reopener_core STATIC
     src/capture/process_info.cpp
     src/capture/window_enum.cpp
     src/capture/window_filter.cpp
+    src/restore/layout.cpp
+    src/restore/matcher.cpp
+    src/restore/place_only.cpp
+    src/restore/placer.cpp
     src/vdesk/vdesk_reader.cpp
     src/shell/cli.cpp)
 target_include_directories(reopener_core PUBLIC src)
@@ -44,6 +49,9 @@ enable_testing()
 add_executable(reopener_tests
     tests/test_main.cpp
     tests/test_cmdline.cpp
+    tests/test_geometry.cpp
+    tests/test_layout.cpp
+    tests/test_matcher.cpp
     tests/test_snapshot.cpp
     tests/test_window_filter.cpp)
 target_link_libraries(reopener_tests PRIVATE reopener_core)
