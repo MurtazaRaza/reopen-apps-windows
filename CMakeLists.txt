@@ -22,6 +22,7 @@ add_library(reopener_core STATIC
     src/core/paths.cpp
     src/core/snapshot.cpp
     src/core/strutil.cpp
+    src/adapters/generic_adapter.cpp
     src/capture/capture.cpp
     src/capture/logon.cpp
     src/capture/monitors.cpp
@@ -29,17 +30,21 @@ add_library(reopener_core STATIC
     src/capture/window_enum.cpp
     src/capture/window_filter.cpp
     src/restore/desktop_plan.cpp
+    src/restore/launch_plan.cpp
+    src/restore/launcher.cpp
     src/restore/layout.cpp
     src/restore/matcher.cpp
+    src/restore/orchestrator.cpp
     src/restore/place_only.cpp
     src/restore/placer.cpp
+    src/restore/window_watcher.cpp
     src/vdesk/vdesk_controller.cpp
     src/vdesk/vdesk_reader.cpp
     src/shell/cli.cpp)
 target_include_directories(reopener_core PUBLIC src)
 target_include_directories(reopener_core SYSTEM PUBLIC third_party)
 target_link_libraries(reopener_core PUBLIC
-    user32 advapi32 shell32 ole32 propsys dwmapi shcore secur32 ntdll)
+    user32 advapi32 shell32 ole32 propsys dwmapi shcore secur32 ntdll userenv)
 
 add_executable(reopener
     src/main.cpp
@@ -52,7 +57,10 @@ add_executable(reopener_tests
     tests/test_main.cpp
     tests/test_cmdline.cpp
     tests/test_desktop_plan.cpp
+    tests/test_generic_adapter.cpp
     tests/test_geometry.cpp
+    tests/test_launch_plan.cpp
+    tests/test_launcher.cpp
     tests/test_layout.cpp
     tests/test_matcher.cpp
     tests/test_snapshot.cpp

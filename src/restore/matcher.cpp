@@ -84,6 +84,11 @@ std::string NormalizeClass(std::string_view cls) {
     }
     // MFC: Afx:00400000:b:00010003:00000006:0a1b2c3d -> Afx
     if (StartsWith(cls, "Afx:")) return "Afx";
+    // Windows Forms: WindowsForms10.Window.8.app.0.141b42a_r6_ad1 -> WindowsForms10.Window.8
+    if (StartsWith(cls, "WindowsForms")) {
+        const size_t app = cls.find(".app.");
+        return std::string(cls.substr(0, app));
+    }
     return std::string(cls);
 }
 
@@ -151,7 +156,14 @@ int ScoreWindow(const WindowRecord& saved, const WindowRecord& live, const Match
     return score;
 }
 
-std::vector<WindowMatch> MatchWindows(const Snapshot& saved, const Snapshot& live) {
+bool SameApp(const AppRecord& saved, const AppRecord& live) {
+    const std::string key = AppKey(saved);
+    if (!key.empty() && key == AppKey(live)) return true;
+    return !saved.aumid.empty() && ToLowerAscii(saved.aumid) == ToLowerAscii(live.aumid);
+}
+
+std::vector<WindowMatch> MatchWindows(const Snapshot& saved, const Snapshot& live,
+                                      const MatchHints& hints) {
     const bool sameSession =
         !saved.logonSession.id.empty() && saved.logonSession.id == live.logonSession.id;
 
@@ -163,12 +175,14 @@ std::vector<WindowMatch> MatchWindows(const Snapshot& saved, const Snapshot& liv
 
     for (size_t sa = 0; sa < saved.apps.size(); ++sa) {
         const AppRecord& savedApp = saved.apps[sa];
-        const std::string key = AppKey(savedApp);
-        if (key.empty()) continue;
+        const auto adoptedIt = hints.adopted.find(sa);
+        const std::set<std::uint32_t>* adopted =
+            adoptedIt == hints.adopted.end() ? nullptr : &adoptedIt->second;
 
         for (size_t la = 0; la < live.apps.size(); ++la) {
             const AppRecord& liveApp = live.apps[la];
-            if (AppKey(liveApp) != key) continue;
+            const bool isAdopted = adopted && liveApp.pid != 0 && adopted->contains(liveApp.pid);
+            if (!isAdopted && !SameApp(savedApp, liveApp)) continue;
 
             MatchContext context;
             context.sameProcess = sameSession && savedApp.pid != 0 && savedApp.pid == liveApp.pid;

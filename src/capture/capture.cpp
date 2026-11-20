@@ -91,7 +91,7 @@ AppRecord MakeAppRecord(const ProcessInfo& process, const std::wstring& windowAu
 
 }  // namespace
 
-Snapshot CaptureSnapshot() {
+Snapshot CaptureSnapshot(bool quiet) {
     Snapshot snapshot;
     snapshot.capturedAt = NowIso8601Utc();
     snapshot.windowsBuild = WindowsBuildNumber();
@@ -160,10 +160,12 @@ Snapshot CaptureSnapshot() {
             MakeWindowRecord(live, monitors, desktops, foreground, z++));
     }
 
-    log::Info("captured {} windows in {} apps on {} desktops, {} monitors ({} visible windows "
-              "filtered out)",
-              snapshot.WindowCount(), snapshot.apps.size(), snapshot.desktops.size(),
-              snapshot.monitors.size(), skipped);
+    if (!quiet) {
+        log::Info("captured {} windows in {} apps on {} desktops, {} monitors ({} visible "
+                  "windows filtered out)",
+                  snapshot.WindowCount(), snapshot.apps.size(), snapshot.desktops.size(),
+                  snapshot.monitors.size(), skipped);
+    }
     return snapshot;
 }
 

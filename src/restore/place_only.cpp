@@ -30,14 +30,6 @@ bool ContainsNoCase(const std::string& haystack, const std::string& needleLower)
     return ToLowerAscii(haystack).find(needleLower) != std::string::npos;
 }
 
-bool PassesFilter(const AppRecord& app, const WindowRecord& window, const std::string& only) {
-    if (only.empty()) return true;
-    const std::string needle = ToLowerAscii(only);
-    const size_t slash = app.exe.find_last_of("\\/");
-    const std::string exeName = slash == std::string::npos ? app.exe : app.exe.substr(slash + 1);
-    return ContainsNoCase(window.title, needle) || ContainsNoCase(exeName, needle);
-}
-
 const WindowRecord* FindByHandle(const Snapshot& snapshot, std::uint64_t hwnd) {
     for (const AppRecord& app : snapshot.apps) {
         for (const WindowRecord& w : app.windows) {
@@ -80,11 +72,21 @@ size_t PlaceReport::Count(PlaceStatus status) const {
         [status](const PlaceOutcome& o) { return o.status == status; }));
 }
 
+bool MatchesOnlyFilter(const AppRecord& app, const WindowRecord& window, const std::string& only) {
+    if (only.empty()) return true;
+    const std::string needle = ToLowerAscii(only);
+    const size_t slash = app.exe.find_last_of("\\/");
+    const std::string exeName = slash == std::string::npos ? app.exe : app.exe.substr(slash + 1);
+    return ContainsNoCase(window.title, needle) || ContainsNoCase(exeName, needle);
+}
+
 const char* PlaceStatusName(PlaceStatus status) {
     switch (status) {
         case PlaceStatus::InPlace: return "in place";
         case PlaceStatus::Moved: return "moved";
         case PlaceStatus::WouldMove: return "would move";
+        case PlaceStatus::WouldLaunch: return "would open";
+        case PlaceStatus::Reopened: return "reopened";
         case PlaceStatus::NotOpen: return "not open";
         case PlaceStatus::Elevated: return "skipped";
         case PlaceStatus::Failed: return "failed";
@@ -95,10 +97,18 @@ const char* PlaceStatusName(PlaceStatus status) {
 PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options) {
     PlaceReport report;
 
-    Snapshot live = CaptureSnapshot();
+    // Whether a saved window is one this pass was asked to handle.
+    const auto wanted = [&saved, &options](size_t a, size_t w) {
+        if (options.windows && !options.windows->contains({a, w})) return false;
+        return MatchesOnlyFilter(saved.apps[a], saved.apps[a].windows[w], options.only);
+    };
+    // The screen and the stacking of other windows are left alone unless everything is restored.
+    const bool everything = options.only.empty() && !options.windows;
+
+    Snapshot live = CaptureSnapshot(/*quiet=*/!options.finalize);
     report.monitors = live.monitors;
     const std::vector<MonitorMatch> mapping = MapMonitors(saved.monitors, live.monitors);
-    const std::vector<WindowMatch> matches = MatchWindows(saved, live);
+    const std::vector<WindowMatch> matches = MatchWindows(saved, live, options.hints);
 
     // (saved app, saved window) -> match
     std::map<std::pair<size_t, size_t>, const WindowMatch*> matchBySaved;
@@ -116,9 +126,8 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
 
     std::vector<bool> needed(saved.desktops.size(), false);
     for (const WindowMatch& m : matches) {
-        const AppRecord& app = saved.apps[m.savedApp];
-        const WindowRecord& window = app.windows[m.savedWindow];
-        if (!PassesFilter(app, window, options.only)) continue;
+        const WindowRecord& window = saved.apps[m.savedApp].windows[m.savedWindow];
+        if (!wanted(m.savedApp, m.savedWindow)) continue;
         if (window.desktop >= 0 && window.desktop < static_cast<int>(needed.size())) {
             needed[static_cast<size_t>(window.desktop)] = true;
         }
@@ -154,7 +163,7 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
         const AppRecord& app = saved.apps[a];
         for (size_t w = 0; w < app.windows.size(); ++w) {
             const WindowRecord& window = app.windows[w];
-            if (!PassesFilter(app, window, options.only)) continue;
+            if (!wanted(a, w)) continue;
 
             PlaceOutcome outcome;
             outcome.app = a;
@@ -261,7 +270,8 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
 
     // The desktop that was on screen when the layout was saved. A filtered restore leaves the
     // screen alone.
-    const int wantCurrent = options.only.empty() ? plan.TargetFor(saved.currentDesktop) : -1;
+    const int wantCurrent =
+        everything && options.finalize ? plan.TargetFor(saved.currentDesktop) : -1;
     const std::string wantCurrentId = desktopId(wantCurrent);
     const auto onScreenId = [&desktops]() -> std::string {
         const std::optional<GUID> current = desktops.Current();
@@ -283,7 +293,7 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
             // Apps often react to being moved (a DPI change, their own layout pass). Give them a
             // moment, put back anything that drifted, then judge the result.
             Sleep(kSettleMs);
-            live = CaptureSnapshot();
+            live = CaptureSnapshot(/*quiet=*/true);
             bool reapplied = false;
             for (const Pending& p : pending) {
                 if (!p.applied) continue;
@@ -299,7 +309,7 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
             }
             if (reapplied) {
                 Sleep(kSettleMs);
-                live = CaptureSnapshot();
+                live = CaptureSnapshot(/*quiet=*/true);
             }
 
             for (const Pending& p : pending) {
@@ -325,7 +335,9 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
                 }
             }
         }
+    }
 
+    if (!options.dryRun && options.finalize) {
         // Stacking order. Only meaningful among the windows we know about, so compare their
         // current relative order with the saved one and leave it alone when it already agrees.
         struct Stacked {
@@ -352,7 +364,7 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
             for (const Stacked& s : stacked) frontToBack.push_back(ToHwnd(s.hwnd));
             // A filtered restore tidies its own windows without pulling them over whatever the
             // user is doing; a full one puts the saved front window back on top.
-            RestoreZOrder(frontToBack, /*raiseFront=*/options.only.empty());
+            RestoreZOrder(frontToBack, /*raiseFront=*/everything);
             report.zOrderRestored = true;
         }
 
@@ -414,9 +426,10 @@ PlaceReport RestorePlaceOnly(const Snapshot& saved, const PlaceOptions& options)
                          saved.apps[b.app].windows[b.window].z;
               });
 
-    log::Info("place-only{} [desktops: {}]: {} in place, {} moved, {} would move, {} not open, "
+    log::Info("place{}{} [desktops: {}]: {} in place, {} moved, {} would move, {} not open, "
               "{} skipped, {} failed",
-              options.dryRun ? " (dry run)" : "", DesktopMethodName(report.desktopMethod),
+              options.dryRun ? " (dry run)" : "", options.finalize ? "" : " (new windows)",
+              DesktopMethodName(report.desktopMethod),
               report.Count(PlaceStatus::InPlace), report.Count(PlaceStatus::Moved),
               report.Count(PlaceStatus::WouldMove), report.Count(PlaceStatus::NotOpen),
               report.Count(PlaceStatus::Elevated), report.Count(PlaceStatus::Failed));

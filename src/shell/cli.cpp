@@ -5,6 +5,7 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -17,6 +18,7 @@
 #include "core/snapshot.h"
 #include "core/strutil.h"
 #include "restore/layout.h"
+#include "restore/orchestrator.h"
 #include "restore/place_only.h"
 #include "vdesk/vdesk_controller.h"
 #include "vdesk/vdesk_reader.h"
@@ -49,6 +51,7 @@ struct Options {
     bool placeOnly = false;
     bool dryRun = false;
     std::string only;
+    int timeoutSeconds = 0;  // 0: each app's default
     DesktopMethod desktopMethod = DesktopMethod::Auto;
     std::vector<std::wstring> rest;  // words after the command
 };
@@ -77,6 +80,14 @@ std::optional<Options> ParseOptions(const std::vector<std::wstring>& args) {
                 return std::nullopt;
             }
             options.only = ToUtf8(args[++i]);
+        } else if (arg == L"--timeout") {
+            const int seconds = i + 1 < args.size() ? _wtoi(args[i + 1].c_str()) : 0;
+            if (seconds < 1 || seconds > 3600) {
+                PrintError("--timeout needs a number of seconds from 1 to 3600");
+                return std::nullopt;
+            }
+            options.timeoutSeconds = seconds;
+            ++i;
         } else if (arg == L"--desktop-method") {
             const std::optional<DesktopMethod> method =
                 i + 1 < args.size() ? ParseDesktopMethod(ToUtf8(args[i + 1])) : std::nullopt;
@@ -106,7 +117,8 @@ void PrintUsage() {
           "Commands:\n"
           "  save       Capture the current window layout\n"
           "  list       Show the saved layout\n"
-          "  restore    Put windows back where the saved layout says they were\n"
+          "  restore    Reopen the saved apps that are closed and put every window back where\n"
+          "             the saved layout says it was. Ctrl+C stops it.\n"
           "  windows    Debug: show every visible top-level window and whether it is kept\n"
           "  desktops   Debug: show virtual desktops and the method used to change them; also\n"
           "             'desktops move <title> <n>', 'switch <n>', 'create', 'remove <n>'\n"
@@ -114,10 +126,11 @@ void PrintUsage() {
           "Options:\n"
           "  --file <path>   Use this snapshot file instead of the default\n"
           "  --verbose, -v   list: also show how each app would be relaunched\n"
-          "  --place-only    restore: only move windows that are already open (required for\n"
-          "                  now; relaunching closed apps is not built yet)\n"
+          "  --place-only    restore: start nothing, only move windows that are already open\n"
           "  --dry-run       restore: show what would happen and change nothing\n"
           "  --only <text>   restore: only windows whose title or app name contains <text>\n"
+          "  --timeout <s>   restore: seconds to wait for a started app's first window\n"
+          "                  (default 30)\n"
           "  --desktop-method <auto|internal|keyboard|none>\n"
           "                  restore, desktops: how virtual desktops are changed (default auto)\n"
           "  --all           windows: include invisible windows\n"
@@ -153,6 +166,16 @@ private:
 std::string FileName(const std::string& path) {
     const size_t slash = path.find_last_of("\\/");
     return slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+// What to call an app in a table: its program, or for a store app (whose window belongs to a
+// shared host process) the package name out of its app ID.
+std::string AppLabel(const AppRecord& app) {
+    const std::string name = FileName(app.exe);
+    if (!app.aumid.empty() && (name.empty() || ToLowerAscii(name) == "applicationframehost.exe")) {
+        return app.aumid.substr(0, app.aumid.find('_'));
+    }
+    return name.empty() ? std::string("(unknown)") : name;
 }
 
 std::string Clip(const std::string& utf8, size_t maxChars) {
@@ -238,8 +261,7 @@ int CommandList(const Options& options) {
     for (const Row& row : rows) {
         const WindowRecord& w = *row.window;
         const Rect r = w.snapRect.value_or(w.normalRect);
-        std::string app = Clip(FileName(row.app->exe), 22);
-        if (app.empty()) app = row.app->aumid.empty() ? "(unknown)" : Clip(row.app->aumid, 22);
+        const std::string app = Clip(AppLabel(*row.app), 22);
         Print("  {:>2}  {:>4}  {:<7}  {:>13}  {:>9}  {:<22}  {}{}{}\n", w.z, DesktopLabel(w.desktop),
               ShortState(w), std::format("{},{}", r.left, r.top),
               std::format("{}x{}", r.Width(), r.Height()), app, Clip(w.title, 60),
@@ -283,13 +305,15 @@ std::string DescribeTarget(const PlacementTarget& target,
                        target.snapRect ? " snapped" : "");
 }
 
-int CommandRestore(const Options& options) {
-    if (!options.placeOnly) {
-        PrintError("relaunching closed apps is not built yet; use 'restore --place-only' to move "
-                   "the windows that are open");
-        return kExitUsage;
-    }
+std::atomic<bool> g_cancel{false};
 
+BOOL WINAPI OnConsoleControl(DWORD type) {
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT) return FALSE;
+    g_cancel.store(true);
+    return TRUE;
+}
+
+int CommandRestore(const Options& options) {
     const std::filesystem::path path = options.file.value_or(SnapshotPath());
     std::string error;
     const std::optional<Snapshot> saved = LoadSnapshot(path, &error);
@@ -304,11 +328,37 @@ int CommandRestore(const Options& options) {
         return kExitFailure;
     }
 
-    PlaceOptions placeOptions;
-    placeOptions.dryRun = options.dryRun;
-    placeOptions.only = options.only;
-    placeOptions.desktopMethod = options.desktopMethod;
-    const PlaceReport report = RestorePlaceOnly(*saved, placeOptions);
+    // Without --place-only, apps that are not open are started first.
+    RestoreReport full;
+    if (options.placeOnly) {
+        PlaceOptions placeOptions;
+        placeOptions.dryRun = options.dryRun;
+        placeOptions.only = options.only;
+        placeOptions.desktopMethod = options.desktopMethod;
+        full.place = RestorePlaceOnly(*saved, placeOptions);
+    } else {
+        RestoreOptions restoreOptions;
+        restoreOptions.dryRun = options.dryRun;
+        restoreOptions.only = options.only;
+        restoreOptions.desktopMethod = options.desktopMethod;
+        restoreOptions.appearTimeoutMs = options.timeoutSeconds * 1000;
+        restoreOptions.cancel = &g_cancel;
+        restoreOptions.progress = [](const std::string& line) {
+            Print("{}\n", line);
+            std::fflush(stdout);
+        };
+        SetConsoleCtrlHandler(OnConsoleControl, TRUE);
+        full = RestoreAll(*saved, restoreOptions);
+        SetConsoleCtrlHandler(OnConsoleControl, FALSE);
+
+        if (full.cancelled) {
+            Print("Cancelled. {} app(s) had been started; windows were left where they are.\n",
+                  full.Count(LaunchStatus::Launched));
+            return kExitFailure;
+        }
+        if (full.Count(LaunchStatus::Launched) > 0) Print("\n");
+    }
+    const PlaceReport& report = full.place;
 
     if (report.outcomes.empty()) {
         Print("No saved windows{}.\n",
@@ -337,11 +387,18 @@ int CommandRestore(const Options& options) {
 
         Print("  {:<10}  {:>4}  {:<20}  {:<44}  {}\n", PlaceStatusName(o.status),
               DesktopLabel(o.targetDesktop >= 0 ? o.targetDesktop : w.desktop),
-              Clip(FileName(app.exe), 20), Clip(w.title, 44), notes);
+              Clip(AppLabel(app), 20), Clip(w.title, 44), notes);
     }
 
     Print("\n");
     if (options.dryRun) {
+        if (full.Count(LaunchStatus::WouldLaunch) > 0) {
+            Print("{} app(s) would be started, to open {} window(s):\n",
+                  full.Count(LaunchStatus::WouldLaunch), report.Count(PlaceStatus::WouldLaunch));
+            for (const AppOutcome& app : full.apps) {
+                if (app.status == LaunchStatus::WouldLaunch) Print("  {}\n", app.command);
+            }
+        }
         Print("Dry run: {} would move, {} already in place, {} not open, {} skipped.\n",
               report.Count(PlaceStatus::WouldMove), report.Count(PlaceStatus::InPlace),
               report.Count(PlaceStatus::NotOpen), report.Count(PlaceStatus::Elevated));
@@ -355,6 +412,9 @@ int CommandRestore(const Options& options) {
             Print("The screen would switch to desktop {}.\n", report.switchedToDesktop + 1);
         }
     } else {
+        if (full.Count(LaunchStatus::Launched) > 0) {
+            Print("Started {} app(s).\n", full.Count(LaunchStatus::Launched));
+        }
         if (report.desktopsCreated > 0) {
             Print("Added {} virtual desktop(s).\n", report.desktopsCreated);
         }
@@ -363,6 +423,9 @@ int CommandRestore(const Options& options) {
         }
         if (report.switchedToDesktop >= 0) {
             Print("Switched to desktop {}.\n", report.switchedToDesktop + 1);
+        }
+        if (report.Count(PlaceStatus::Reopened) > 0) {
+            Print("{} reopened, ", report.Count(PlaceStatus::Reopened));
         }
         Print("{} moved, {} already in place, {} not open, {} skipped, {} failed.{}{}\n",
               report.Count(PlaceStatus::Moved), report.Count(PlaceStatus::InPlace),
@@ -381,8 +444,9 @@ int CommandRestore(const Options& options) {
               DesktopMethodName(report.desktopMethod),
               report.desktopNote.empty() ? std::string() : " (" + report.desktopNote + ")");
     }
-    const bool failed =
-        report.Count(PlaceStatus::Failed) > 0 || (!options.dryRun && !report.desktopError.empty());
+    const bool failed = report.Count(PlaceStatus::Failed) > 0 ||
+                        full.Count(LaunchStatus::Failed) > 0 ||
+                        (!options.dryRun && !report.desktopError.empty());
     return failed ? kExitFailure : kExitOk;
 }
 

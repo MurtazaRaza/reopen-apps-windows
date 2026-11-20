@@ -63,6 +63,42 @@ TEST_CASE("NormalizeClass strips per-launch parts") {
     CHECK(NormalizeClass("HwndWrapper[A.exe;;x]") != NormalizeClass("HwndWrapper[B.exe;;x]"));
     CHECK(NormalizeClass("Afx:00400000:b:00010003:00000006:0a1b2c3d") == "Afx");
     CHECK(NormalizeClass("Chrome_WidgetWin_1") == "Chrome_WidgetWin_1");
+    CHECK(NormalizeClass("WindowsForms10.Window.8.app.0.141b42a_r6_ad1") ==
+          NormalizeClass("WindowsForms10.Window.8.app.0.2bf8098_r8_ad1"));
+    CHECK(NormalizeClass("WindowsForms10.Window.8.app.0.141b42a_r6_ad1") !=
+          NormalizeClass("WindowsForms10.EDIT.app.0.141b42a_r6_ad1"));
+}
+
+TEST_CASE("SameApp accepts the same executable or the same app ID") {
+    AppRecord saved = App("C:\\Apps\\Tree\\app-3.4.31\\Tree.exe", {});
+    CHECK(SameApp(saved, App("c:\\apps\\tree\\app-3.4.31\\tree.exe", {})));
+    CHECK(!SameApp(saved, App("C:\\Apps\\Tree\\app-3.4.32\\Tree.exe", {})));
+
+    // After an update the folder differs, but the app ID does not.
+    saved.aumid = "com.squirrel.Tree.Tree";
+    AppRecord updated = App("C:\\Apps\\Tree\\app-3.4.32\\Tree.exe", {});
+    updated.aumid = "com.squirrel.tree.tree";
+    CHECK(SameApp(saved, updated));
+
+    CHECK(!SameApp(AppRecord{}, AppRecord{}));
+}
+
+TEST_CASE("adopted processes match a saved app whatever their executable") {
+    Snapshot saved;
+    saved.apps.push_back(App("C:\\Old\\launcher.exe", {Win("Main")}));
+    Snapshot live;
+    live.apps.push_back(App("C:\\New\\real.exe", {Win("Main")}));
+    live.apps[0].pid = 4242;
+
+    CHECK(MatchWindows(saved, live).empty());
+
+    MatchHints hints;
+    hints.adopted[0] = {4242};
+    CHECK(MatchWindows(saved, live, hints).size() == 1);
+
+    hints.adopted.clear();
+    hints.adopted[0] = {1};  // some other process
+    CHECK(MatchWindows(saved, live, hints).empty());
 }
 
 TEST_CASE("NormalizeTitle ignores case, padding and unsaved markers") {

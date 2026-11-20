@@ -13,7 +13,43 @@ Each milestone ends with a check that can be run by hand on this PC.
 | M1 Capture | Done 2026-11-19. 15 windows captured; all 15 matched an independent live reading. Not yet compared by eye against Alt-Tab and Task View. |
 | M2 Placement | Done 2026-11-19. Smoke test (`tests\smoke\place-only.ps1`) restores four scrambled windows to 0 px, with show state, stacking order and focus. Not verified: a real monitor change (unit tests only), and a real unfiltered restore on a full desktop (dry run only). |
 | M3 Virtual desktops | Done 2026-11-19. The spike passed: the internal interfaces work on build 26200. Smoke test (`tests\smoke\desktops.ps1`) moves three windows back to their desktops, re-adds a removed desktop, and switches the screen. Not verified: the automatic fall-back when the internal interfaces are missing (only the forced keyboard method was run), an Explorer restart mid-run, and a real unfiltered restore on a full desktop. |
-| M4 onward | Not started. |
+| M4 Launch and generic adapter | Done 2026-11-19. Smoke test (`tests\smoke\relaunch.ps1`) closes three throwaway apps and `restore` starts each exactly once, in place, including one minimised and one on another desktop; it also covers a no-op second run, the keyboard method, an app that shows no window and a missing program. Calculator was reopened by app ID and Ctrl+C was checked, both by hand. Not verified: the check as written below, because it means closing your SourceTree, Docker Desktop, Unity Hub and Claude (their launch rules are unit-tested only); a launcher that hands over to another program; and an app that moves its own window after it appears. |
+| M5 onward | Not started. |
+
+### Findings from M4 that later milestones must use
+
+- **"Already open" is judged by program and window class, nothing more.** Any open window of
+  the same program with the same class counts as the saved one, whatever its title or
+  arguments. That is right for single-process apps whose titles change (Chrome, Claude) and
+  wrong for apps that run one process per document: with Unity project B open and project A
+  saved, the generic rule would move B's window to A's place and not start A. The Unity
+  adapter (M5) needs a match key (the project path), and the adapter interface needs a way to
+  veto a pairing, not only a bonus.
+- **The adapter interface is smaller than in the spec.** It has `Claims`, `PlanLaunch` and
+  `GetTimeouts`. The capture and match hooks are added with the first adapter that uses them.
+- **Explorer and Unity editors are refused by the generic adapter** until their adapters exist;
+  their windows are still placed when open. Chrome and Cursor go through the generic adapter
+  for now: one launch, then wait for every saved window, giving up 8 s after the last one
+  arrived.
+- **An app is started only when none of its saved windows is open.** If some are open and
+  others are not, it is not started again and the missing windows are reported.
+- **Started apps get the user's standard environment, not Reopener's.** Checked: a child
+  started from a shell with 30 session variables saw none of them. Without this, apps
+  restored from a terminal would inherit whatever that terminal had set.
+- **New windows are placed twice:** on sight, so a window for another desktop leaves the screen
+  at once, and again after a 1 s settle. No test window has ever drifted, so the second pass
+  has still not corrected anything real.
+- **Windows Forms class names differ per process** (`WindowsForms10.Window.8.app.0.<hash>`).
+  The matcher now ignores the hash.
+- **Squirrel apps and Docker Desktop have launch rules** in the generic adapter (the launcher
+  beside the `app-x.y.z` folders; the entry point above `frontend\`). Both files exist on this
+  PC; neither rule has started the real app yet.
+- **Packaged apps start by app ID** (`IApplicationActivationManager`). Worked for Calculator.
+  The second route through `shell:AppsFolder` has not run.
+- **Timing:** three apps were back in place 3.3 s after `restore` began.
+- **The display mode changed during the session** (2880x1800 at 200% to 2560x1600 at 150%). A
+  dry run against a snapshot from before the change scaled every window to fit. That is the
+  first sighting of M2's monitor remapping on a real change, though still only as a dry run.
 
 ### Findings from M3 that later milestones must use
 
@@ -158,11 +194,15 @@ confirm it also works, more slowly.
 
 **Check:** save; close SourceTree, Docker Desktop's window, Unity Hub and Claude; run `restore`.
 Each relaunches once and lands in place on the right desktop. Running `restore` again launches
-nothing new.
+nothing new. (Still to be run by hand; see the status table. `restore --dry-run` shows what
+would be started without starting it.)
 
 ## M5 — Dedicated adapters
 
 In order of increasing uncertainty, each checked the same way: save, close the app, `restore`.
+First extend the adapter interface with the capture hook and a match hook that can veto a
+pairing (see the M4 findings), and move the per-app refusals out of the generic adapter as each
+dedicated adapter lands.
 
 1. **Explorer** (windows only): `IShellWindows` capture with parsing names; one window per saved
    window at the active tab's folder. Check with a normal folder, a network or removable path

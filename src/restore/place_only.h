@@ -1,10 +1,14 @@
 #pragma once
 
+#include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/snapshot.h"
 #include "restore/layout.h"
+#include "restore/matcher.h"
 #include "vdesk/vdesk_controller.h"
 
 namespace reopener {
@@ -16,12 +20,24 @@ struct PlaceOptions {
     // on screen is left alone.
     std::string only;
     DesktopMethod desktopMethod = DesktopMethod::Auto;
+
+    // The rest is for the full restore, which places windows as the apps it started show them.
+    // When set, only these saved windows (app index, window index) are touched.
+    std::optional<std::set<std::pair<size_t, size_t>>> windows;
+    // Stacking order, the desktop on screen and focus. Off for the intermediate passes.
+    bool finalize = true;
+    MatchHints hints;
 };
+
+// The --only rule: the window's title or its app's executable name contains the text.
+bool MatchesOnlyFilter(const AppRecord& app, const WindowRecord& window, const std::string& only);
 
 enum class PlaceStatus {
     InPlace,     // already where it belongs
     Moved,       // placed and verified
     WouldMove,   // dry run: needs placing
+    WouldLaunch, // dry run of a full restore: its app would be started
+    Reopened,    // full restore: its app was started and the window is in place
     NotOpen,     // no live window matches
     Elevated,    // the app runs as administrator; a normal process cannot move it
     Failed,      // tried, but the window is not where it should be

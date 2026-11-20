@@ -78,6 +78,11 @@ they are.
 | `reopener restore` | Restore the saved snapshot now. |
 | `reopener restore --place-only` | Only move windows that already exist; launch nothing. |
 | `reopener restore --dry-run` | Print the restore plan and do nothing. |
+| `reopener restore --only <text>` | Restore only windows whose title or app name contains the text. |
+| `reopener restore --timeout <s>` | Seconds to wait for a started app's first window. |
+
+`Ctrl+C` cancels a running `restore`: nothing more is started or waited for, and windows stay
+where they are.
 
 These exist mainly so every stage can be tested without rebooting. The tray menu also offers
 **Save layout now** and **Restore saved layout**.
@@ -190,17 +195,21 @@ Shape, abbreviated:
 3. Make sure enough virtual desktops exist (5.5).
 4. Build a launch plan: one entry per app, produced by its adapter.
 5. For each entry, skip the launch if the app is already running (it auto-started, or Windows
-   restarted it); otherwise launch it. Launches run in parallel with a small stagger.
+   restarted it); otherwise launch it. "Running" means at least one of its saved windows is
+   open: an app that sits in the tray with no window is started, which makes it show its
+   window, and an app with some windows open and others missing is not started again.
+   Launches run in parallel with a small stagger.
 6. Watch for new top-level windows. Match each to a saved window (5.2), move it to its
-   desktop, then apply its placement (5.3).
+   desktop and apply its placement (5.3) at once, and apply it again after the settle period.
 7. When every window is matched or has timed out, rebuild Z-order from back to front, switch to
    the saved current desktop, activate the saved foreground window, and show the summary.
 
 ### 5.2 Matching new windows to saved ones
 
 A new window is a candidate for a saved app when it belongs to the launched process, one of its
-descendants, or any process with the same executable path (launchers that hand off to an
-existing process make the launched PID useless).
+descendants, any process with the same executable path (launchers that hand off to an
+existing process make the launched PID useless), or any process with the same app user model
+ID (the install folder of a packaged or self-updating app changes with its version).
 
 Among candidates, score against each unmatched saved window:
 
@@ -255,8 +264,10 @@ Windows pinned to all desktops are not handled in v1.
 
 ### 5.6 Timeouts
 
-Each app has a window-appearance timeout: 30 s by default, 10 minutes for Unity. A timed-out
-window is reported in the summary and logged. One slow app never holds up the others.
+Each app has a window-appearance timeout: 30 s by default, 10 minutes for Unity. Once an app's
+first window is there, the wait for its remaining windows ends 8 s after the latest one
+arrived. A timed-out window is reported in the summary and logged. One slow app never holds up
+the others, except with the keyboard fallback, where apps are started one desktop at a time.
 
 ## 6. Adapters
 
@@ -273,12 +284,29 @@ struct IAppAdapter {
 };
 ```
 
+As built in M4 the interface has only `Claims`, `PlanLaunch` and `GetTimeouts`, all taking the
+saved `AppRecord`. `Capture` and the match hook join it with the first dedicated adapter; the
+match hook must be able to reject a pairing, not only add a bonus (two Unity editors on
+different projects are the same program with the same window class).
+
 ### 6.1 Generic (everything without a dedicated adapter)
 
 Relaunch with the saved executable, command line and working directory; packaged apps are
 activated by app user model ID instead. Arguments on a secret denylist (token, password and
 session switches) are dropped. Covers SourceTree, Docker Desktop, Claude and anything new.
 Document restore is whatever the app does by itself when started that way.
+
+- The app is started with the user's standard environment, as from the Start menu, not with a
+  copy of Reopener's.
+- A Squirrel-installed app (`...\app-1.2.3\App.exe`) is started through the launcher beside
+  its version folders, so an update between save and restore does not bring back the old
+  version.
+- Docker Desktop's window belongs to a helper under `frontend\`; the entry point one folder up
+  is started instead, with no arguments.
+- An app running as administrator is not started. A program file that no longer exists is
+  reported as a failure.
+- Any open window of the same program and class counts as the saved window, whatever its
+  title. Apps that run one process per document need a dedicated adapter to be told apart.
 
 ### 6.2 File Explorer
 

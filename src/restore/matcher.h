@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,7 +16,7 @@ namespace reopener {
 std::string AppKey(const AppRecord& app);
 
 // Removes the per-launch parts some frameworks put in window class names (WPF appends a
-// fresh GUID each run, MFC appends handle values).
+// fresh GUID each run, MFC appends handle values, Windows Forms appends a per-process hash).
 std::string NormalizeClass(std::string_view cls);
 
 // Lower-cases, trims and strips unsaved-document markers.
@@ -41,9 +44,20 @@ struct WindowMatch {
     int score = 0;
 };
 
+// Whether a live app is the saved one: the same executable, or the same app user model ID.
+// The ID covers apps whose install folder changes with every update.
+bool SameApp(const AppRecord& saved, const AppRecord& live);
+
+struct MatchHints {
+    // Processes that count as a saved app's own even though SameApp says no: the ones a
+    // restore started for it, and their descendants. Saved app index -> process IDs.
+    std::map<size_t, std::set<std::uint32_t>> adopted;
+};
+
 // Pairs saved windows with live ones, best fits first; each window is used at most once.
 // Windows are only ever paired within the same application. `live` is a snapshot of the
 // current state, so both sides are plain data.
-std::vector<WindowMatch> MatchWindows(const Snapshot& saved, const Snapshot& live);
+std::vector<WindowMatch> MatchWindows(const Snapshot& saved, const Snapshot& live,
+                                      const MatchHints& hints = {});
 
 }  // namespace reopener
