@@ -89,6 +89,11 @@ public:
 
     virtual LaunchPlan PlanLaunch(const AppRecord& app, const LaunchRequest& request,
                                   const Probe& probe) const = 0;
+
+    // Called once for each saved window a restore started, when its new window (`hwnd`)
+    // first shows up and before it is placed. For what can only be done to a live window.
+    virtual void Arrived(const AppRecord& /*app*/, const WindowRecord& /*saved*/,
+                         std::uint64_t /*hwnd*/) const {}
     virtual Timeouts GetTimeouts(const AppRecord&) const { return {}; }
 };
 

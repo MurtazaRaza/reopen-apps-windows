@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "adapters/adapter.h"
+#include "core/config.h"
 #include "core/snapshot.h"
 #include "restore/matcher.h"
 
@@ -22,6 +23,15 @@ struct AppNeed {
 // Whether and how each one is started is its adapter's decision.
 std::vector<AppNeed> FindNeeds(const Snapshot& saved, const std::vector<WindowMatch>& matches,
                                const std::function<bool(size_t app, size_t window)>& included);
+
+// What to start for one app: its adapter's plan, unless config.json gives the app its own
+// command. That command is run once, when none of the app's windows are open, and is
+// expected to bring back every missing window.
+LaunchPlan PlanFor(const AppRecord& app, const LaunchRequest& request, const Probe& probe,
+                   const Config& config);
+
+// The app's adapter's timeouts, with config.json's overrides for that app.
+Timeouts TimeoutsFor(const AppRecord& app, const Config& config);
 
 // A group of steps that is started together and waited for together.
 struct LaunchGroup {

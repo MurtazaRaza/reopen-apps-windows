@@ -11,8 +11,8 @@ namespace reopener {
 std::vector<std::wstring> SplitCommandLine(const std::wstring& commandLine);
 
 // True for a switch (-x, --x, /x) whose name suggests it carries a credential: tokens,
-// passwords, secrets, API keys, session IDs.
-bool IsSecretSwitch(std::string_view arg);
+// passwords, secrets, API keys, session IDs. `extra` adds more words (lower case) to look for.
+bool IsSecretSwitch(std::string_view arg, const std::vector<std::string>& extra = {});
 
 struct SanitizedArgs {
     std::vector<std::string> kept;
@@ -21,6 +21,7 @@ struct SanitizedArgs {
 
 // Removes secret switches and their values so they are never written to disk or replayed.
 // Handles both "--token=abc" and "--token abc". Expects arguments without argv[0].
-SanitizedArgs SanitizeArgs(const std::vector<std::string>& args);
+SanitizedArgs SanitizeArgs(const std::vector<std::string>& args,
+                           const std::vector<std::string>& extra = {});
 
 }  // namespace reopener

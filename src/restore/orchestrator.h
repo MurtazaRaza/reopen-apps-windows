@@ -27,6 +27,9 @@ struct RestoreOptions {
     const std::atomic<bool>* cancel = nullptr;
     // Called with one line of text as things happen, for a caller that shows progress.
     std::function<void(const std::string&)> progress;
+    // Called as started apps' windows show up: how many of the windows being reopened are
+    // done (shown, or given up on) out of how many. Not called when nothing is started.
+    std::function<void(int done, int total)> counts;
 };
 
 enum class LaunchStatus {

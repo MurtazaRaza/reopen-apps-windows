@@ -16,7 +16,43 @@ Each milestone ends with a check that can be run by hand on this PC.
 | M4 Launch and generic adapter | Done 2026-11-19. Smoke test (`tests\smoke\relaunch.ps1`) closes three throwaway apps and `restore` starts each exactly once, in place, including one minimised and one on another desktop; it also covers a no-op second run, the keyboard method, an app that shows no window and a missing program. Calculator was reopened by app ID and Ctrl+C was checked, both by hand. Not verified: the check as written below, because it means closing your SourceTree, Docker Desktop, Unity Hub and Claude (their launch rules are unit-tested only); a launcher that hands over to another program; and an app that moves its own window after it appears. |
 | M5 Dedicated adapters | Done 2026-11-19, each checked as far as it can be without closing your own apps. Explorer: real windows closed and reopened (`tests\smoke\explorer.ps1`). Cursor: two extra windows in the running Cursor, one closed and reopened (`cursor.ps1`). Chrome: a second Chrome in a throwaway data folder with two profiles, ended the way Windows ends it and restored (`chrome.ps1`). Unity: a stand-in program named `Unity.exe` (`unity.ps1`). Not verified: a real Unity editor started with only `-projectPath`; Cursor and your real Chrome started from fully closed; an Explorer window with several tabs; Chrome with a background process and no window. All of these need your apps closed and are re-checked in M6. |
 | M6 Shutdown and sign-in | Built 2026-11-20; **the five checks below have not been run**, because each one signs you out or restarts the PC. What ran instead is `tests\smoke\signin.ps1`, with Windows not asked to do anything: the layout is saved and marked, a one-time sign-in entry is set, a cancelled shutdown clears both, a confirmed one keeps both, the next sign-in (faked by editing the snapshot) reopens the closed windows once, and a second sign-in reopens nothing. Not verified: Windows really ending the session on `reopener restart`, `shutdown` and `signout`; Windows really running the sign-in entry; the cancel message arriving from the real "apps are preventing shutdown" screen; and every adapter after a real shutdown. |
-| M7 onward | Not started. |
+| M7 Tray and dialogs | Built 2026-11-20; **the acceptance test below has not been run**, since it restarts the PC. What ran instead is `tests\smoke\tray.ps1`, against a test tray of its own: Save layout now and Restore saved layout from the menu (2 windows back, 0 px off), the dialog's Restart (saved, marked, one-time entry set) and Cancel (nothing saved), a cancel from Windows clearing the mark whether the tray or `reopener restart` asked, Cancel restore (stopped in under a second), a second start handing over, and Exit. `signin.ps1` now goes through the tray. The hotkey press was checked too, once the screen was unlocked. Not verified: how the dialog, icon and notifications look; the tray icon at sign-in, before the taskbar exists. |
+| M8 Hardening | In progress. Done 2026-11-20: Explorer tabs, behind `"explorerTabs": true` (`tests\smoke\explorer-tabs.ps1`: three tabs back in the planned order, the right one showing, 0 px off). Left, and all needing you: the multi-monitor pass with an external display, per-app overrides found in use (the settings file now takes them), and a week of daily use. |
+
+### Findings from M7 that later milestones must use
+
+- **The tray is `reopenerw.exe` with no arguments**, one per sign-in. `--autostart` hands
+  over to `--tray --sign-in`, which restores with progress on the icon and then stays only if
+  autostart is on. `reopenerw restart` (and the others) is handed to the running tray, or
+  starts a tray for that one job.
+- **The tray listens for cancelled shutdowns all the time** and clears any mark from this
+  sign-in, so the gap M6 left (a cancel after the command was killed) is closed while the
+  tray runs.
+- **The dialog is a task dialog** looked up at run time, so the unit tests, which have no
+  common-controls manifest, still load. It shows the adapters' answer for "every window
+  closed, nothing running", which is what the next sign-in will see.
+- **`reopener restart` now asks first.** Scripts pass `--yes`; `--dry-run` prints the
+  dialog's text.
+- **`config.json` is read on every tray menu open** and by each command. Rules apply at three
+  points: exclude at capture, launch commands and timeouts in planning, extra deny words when
+  command lines are saved.
+- **Smoke tests that send keys or set focus fail on a locked screen.** `tray.ps1` checks
+  first and skips the hotkey press; `place-only.ps1` (focus at save time) and `relaunch.ps1`
+  (the keyboard desktop method) do not, and failed that way during M7; both passed again once
+  the screen was unlocked.
+
+### Findings from M8 so far
+
+- **Explorer has a new-tab command that needs no keys:** `WM_COMMAND` 0xA21B posted to the
+  `CabinetWClass` window (not to its tab child). The new tab is listed by `IShellWindows`
+  within about 200 ms and takes `Navigate2` with an item ID list.
+- **The tab added last is the one shown,** and neither `Quit` on a tab nor `WM_CLOSE` closes
+  a chosen tab: both close the tab on screen. So the tab that was showing is reopened last,
+  which also keeps the window matching its saved folder.
+- **Adapters gained an arrival hook** (`Arrived`), called once per reopened window when it
+  first shows up and before it is placed, on the current desktop.
+- **Unit tests now run with a data folder of their own,** so a `config.json` of yours cannot
+  change their outcome.
 
 ### Findings from M6 that later milestones must use
 
@@ -378,11 +414,30 @@ If a check goes wrong, `%LOCALAPPDATA%\Reopener\logs\reopener.log` has the detai
 - Global hotkey.
 - `config.json` loading, with per-app rules.
 
-**Check:** the full acceptance test in SPEC section 11, driven entirely from the tray.
+**Check:** the full acceptance test in SPEC section 11, driven entirely from the tray. Not run
+yet. Before it, with the screen unlocked, these take a minute and end nothing:
+
+1. Start the tray and look at it: the icon fits the taskbar, the menu opens on a click.
+
+   ```powershell
+   build\release\reopenerw.exe
+   ```
+
+2. **Restart and reopen…**, then **Cancel** in the dialog: the groups name your apps as
+   expected, and nothing is saved.
+3. Put `"hotkey": "Ctrl+Alt+R"` in the settings file (**Open settings file**), open the menu
+   once, press the keys: the dialog opens.
+4. **Restore saved layout** with a window or two closed: the icon fills, a notification sums
+   up, and clicking it shows the details.
+
+Then the acceptance test, which also covers M6's checks: **Sign out and reopen…** first, as
+the cheap stand-in, then **Restart and reopen…**, **Shut down and reopen…**, and a restart
+cancelled at the "apps are preventing shutdown" screen.
 
 ## M8 — Hardening
 
-- Explorer tabs through the `Ctrl+T` and navigate workaround, behind a config flag until proven.
+- Explorer tabs, behind a config flag until proven. **Done**, through Explorer's new-tab
+  command rather than `Ctrl+T`; `"explorerTabs": true` turns it on.
 - Multi-monitor pass with an external display: save docked, restore undocked, and the reverse.
 - Per-app overrides discovered during use (custom launch commands, longer settle periods).
 - A week of daily use; fix what the logs show.

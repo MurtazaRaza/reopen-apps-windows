@@ -13,6 +13,8 @@
 
 #include "capture/capture.h"
 #include "capture/window_enum.h"
+#include "adapters/adapter.h"
+#include "core/config.h"
 #include "core/log.h"
 #include "core/oplock.h"
 #include "core/paths.h"
@@ -21,9 +23,12 @@
 #include "restore/layout.h"
 #include "restore/orchestrator.h"
 #include "restore/place_only.h"
+#include "shell/confirm.h"
 #include "shell/power.h"
+#include "shell/preview.h"
 #include "shell/report.h"
 #include "shell/startup.h"
+#include "shell/tray.h"
 #include "vdesk/vdesk_controller.h"
 #include "vdesk/vdesk_reader.h"
 
@@ -54,6 +59,7 @@ struct Options {
     bool all = false;
     bool placeOnly = false;
     bool dryRun = false;
+    bool yes = false;  // restart, shutdown, signout: no confirm dialog
     std::string only;
     int timeoutSeconds = 0;  // 0: each app's default
     DesktopMethod desktopMethod = DesktopMethod::Auto;
@@ -78,6 +84,8 @@ std::optional<Options> ParseOptions(const std::vector<std::wstring>& args) {
             options.placeOnly = true;
         } else if (arg == L"--dry-run") {
             options.dryRun = true;
+        } else if (arg == L"--yes" || arg == L"-y") {
+            options.yes = true;
         } else if (arg == L"--only") {
             if (i + 1 >= args.size()) {
                 PrintError("--only needs some text to match");
@@ -123,7 +131,8 @@ void PrintUsage() {
           "  list       Show the saved layout\n"
           "  restore    Reopen the saved apps that are closed and put every window back where\n"
           "             the saved layout says it was. Ctrl+C stops it.\n"
-          "  restart    Save the layout, restart Windows, and reopen everything at sign-in\n"
+          "  restart    Save the layout, restart Windows, and reopen everything at sign-in.\n"
+          "             Asks first in a dialog, which --yes skips.\n"
           "  shutdown   The same, shutting down; everything reopens at the next start\n"
           "  signout    The same, signing out\n"
           "  status     Show whether a layout is waiting to be reopened, and related settings\n"
@@ -139,13 +148,17 @@ void PrintUsage() {
           "  --place-only    restore: start nothing, only move windows that are already open\n"
           "  --dry-run       restore, restart, shutdown, signout: show what would happen and\n"
           "                  change nothing\n"
+          "  --yes, -y       restart, shutdown, signout: do not ask first\n"
           "  --only <text>   restore: only windows whose title or app name contains <text>\n"
           "  --timeout <s>   restore: seconds to wait for a started app's first window\n"
           "                  (default 30)\n"
           "  --desktop-method <auto|internal|keyboard|none>\n"
           "                  restore, desktops: how virtual desktops are changed (default auto)\n"
           "  --all           windows: include invisible windows\n"
-          "  --version       Print the version\n",
+          "  --version       Print the version\n"
+          "\n"
+          "reopenerw.exe, next to this program, is the tray icon. Settings are in\n"
+          "config.json in the data folder; the tray menu opens it.\n",
           REOPENER_VERSION);
 }
 
@@ -316,52 +329,37 @@ int CommandRestore(const Options& options) {
     return RestoreFailed(full, options.dryRun) ? kExitFailure : kExitOk;
 }
 
-// Clears the mark and the one-time sign-in entry after a shutdown that did not happen.
-void Disarm(const std::filesystem::path& path) {
-    std::string error;
-    if (!SetPending(path, false, &error)) log::Error("could not clear the mark: {}", error);
-    DisarmOnce();
-}
-
 // restart, shutdown, signout: save the layout, mark it for reopening, and ask Windows to go.
 int CommandExit(const Options& options, PowerAction action) {
     if (options.file) {
         PrintError("--file cannot be used here: the sign-in after this reads the default snapshot");
         return kExitUsage;
     }
-    const std::filesystem::path path = SnapshotPath();
 
-    // The lock is given up before Windows is asked: the wait that follows can last as long
-    // as the user sits at the "apps are preventing shutdown" screen.
-    Snapshot snapshot;
-    {
-        OperationLock lock;
-        if (!lock.Held()) {
-            PrintError("another save or restore is already running");
-            return kExitFailure;
-        }
-        snapshot = CaptureSnapshot();
-        snapshot.pending = true;
+    // What would come back, as the restore at the next sign-in would see it.
+    const auto preview = [] {
+        const Snapshot now = CaptureSnapshot(/*quiet=*/true);
+        return PreviewExit(now, SystemProbe(), *ActiveConfig(), FriendlyAppName);
+    };
 
-        if (options.dryRun) {
-            Print("Would save {} windows from {} apps, mark them to be reopened, and {}.\n",
-                  snapshot.WindowCount(), snapshot.apps.size(), PowerActionName(action));
-            Print("Nothing was saved and Windows was not asked to do anything.\n");
-            return kExitOk;
-        }
+    if (options.dryRun) {
+        const ExitPreview what = preview();
+        Print("{}\n{}\n\n", PreviewHeadline(what), PreviewBody(what));
+        Print("Would save the layout, mark it to be reopened, and {}.\n", PowerActionName(action));
+        Print("Nothing was saved and Windows was not asked to do anything.\n");
+        return kExitOk;
+    }
+    if (!options.yes && !ConfirmExit(nullptr, action, preview())) {
+        Print("Cancelled. Nothing was saved.\n");
+        return kExitFailure;
+    }
 
-        std::string error;
-        if (!SaveSnapshot(path, snapshot, &error)) {
-            PrintError("{}", error);
-            log::Error("save before {} failed: {}", PowerActionName(action), error);
-            return kExitFailure;
-        }
-        // Something has to run at the next sign-in. With autostart on, that is already so.
-        if (!IsAutostartOn() && !ArmOnce(&error)) {
-            PrintError("could not arrange for the layout to be reopened at sign-in: {}", error);
-            Disarm(path);
-            return kExitFailure;
-        }
+    std::string error;
+    const std::optional<Snapshot> snapshot = SaveForExit(&error);
+    if (!snapshot) {
+        PrintError("{}", error);
+        log::Error("save before {} failed: {}", PowerActionName(action), error);
+        return kExitFailure;
     }
 
     EndSessionWatcher watcher;
@@ -369,14 +367,14 @@ int CommandExit(const Options& options, PowerAction action) {
     if (!asked.ok) {
         PrintError("Windows refused to {}: {}", PowerActionName(action), asked.error);
         log::Error("{} refused: {}", PowerActionName(action), asked.error);
-        Disarm(path);
+        DisarmExit();
         return kExitFailure;
     }
     Print("Saved {} windows from {} apps. They will be reopened at the next sign-in.\n",
-          snapshot.WindowCount(), snapshot.apps.size());
+          snapshot->WindowCount(), snapshot->apps.size());
     std::fflush(stdout);
     log::Info("{}: saved {} windows, marked for reopening", PowerActionName(action),
-              snapshot.WindowCount());
+              snapshot->WindowCount());
 
     const ExitMode mode = CurrentExitMode();
     if (mode == ExitMode::Simulated) {
@@ -392,13 +390,13 @@ int CommandExit(const Options& options, PowerAction action) {
             log::Info("the session is ending");
             return kExitOk;
         case ExitOutcome::Cancelled:
-            Disarm(path);
+            DisarmExit();
             log::Warn("the {} was cancelled; the mark is cleared", PowerActionName(action));
             Print("Windows did not {}: it was cancelled. Nothing will be reopened.\n",
                   PowerActionName(action));
             return kExitFailure;
         case ExitOutcome::TimedOut:
-            Disarm(path);
+            DisarmExit();
             log::Warn("nothing heard from Windows about the {}; the mark is cleared",
                       PowerActionName(action));
             Print("Windows did not {} within ten minutes. Nothing will be reopened.\n",
@@ -452,6 +450,7 @@ int CommandStatus(const Options&) {
     Print("Runs at sign-in: {}\n", autostart ? "always (autostart is on)"
                                    : armed   ? "once, at the next sign-in"
                                              : "no");
+    Print("Tray icon:       {}\n", FindTray() ? "running" : "not running");
     if (CurrentExitMode() != ExitMode::Real) {
         Print("Test mode:       restart, shutdown and signout are simulated "
               "(REOPENER_SIMULATE_EXIT is set)\n");
@@ -602,6 +601,7 @@ int RunCli(const std::vector<std::wstring>& args) {
     if (!options) return kExitUsage;
 
     log::Init(LogDir());
+    for (const std::string& problem : ReloadConfig()) PrintError("config.json: {}", problem);
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     if (FAILED(com)) {

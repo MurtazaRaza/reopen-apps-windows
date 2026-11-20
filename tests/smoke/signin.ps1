@@ -11,8 +11,9 @@
   Covered: the dry run saves nothing; "restart" saves the layout, marks it and sets a one-time
   sign-in entry; a sign-in in the same session reopens nothing; a cancelled shutdown clears
   the mark and the entry, a confirmed one leaves them; at the next sign-in (the snapshot is
-  edited to look as if it came from an earlier one) the closed windows come back in place,
-  once; and autostart on/off.
+  edited to look as if it came from an earlier one) the tray starts and the closed windows
+  come back in place, once; and autostart on/off. The confirm dialog is skipped with --yes
+  here; tests\smoke\tray.ps1 covers it.
 
   Not covered, because it needs the real thing: Windows actually ending the session, and
   Windows actually running the sign-in entry. See docs\PLAN.md, M6, for those checks.
@@ -136,7 +137,7 @@ function Invoke-Background([string]$Argument) {
 function Invoke-Waiting([string]$Verb, [bool]$Ending) {
     $env:REOPENER_SIMULATE_EXIT = 'wait'
     $outFile = Join-Path $dataDir 'waiting.txt'
-    $p = Start-Process $Exe -ArgumentList $Verb -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile
+    $p = Start-Process $Exe -ArgumentList $Verb, '--yes' -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile
     $null = $p.Handle   # without this the exit code cannot be read later
     $env:REOPENER_SIMULATE_EXIT = '1'
     $watcher = [IntPtr]::Zero
@@ -183,12 +184,13 @@ try {
 
     # --- Dry run saves nothing ---------------------------------------------------------------
     $dry = Invoke-Reopener restart --dry-run
-    if (-not ($dry -match 'Would save \d+ windows')) { $failures += "dry run: $dry" }
+    if (-not ($dry -match 'Would save the layout')) { $failures += "dry run: $dry" }
+    if (-not ($dry -match 'Reopen \d+ windows?')) { $failures += "the dry run did not show what would come back: $dry" }
     if (Test-Path $snapshot) { $failures += 'the dry run saved a snapshot' }
     if (Get-Entry $runOnceKey) { $failures += 'the dry run set a sign-in entry' }
 
     # --- "restart": saved, marked, and set to run once at sign-in -------------------------------
-    $out = Invoke-Reopener restart
+    $out = Invoke-Reopener restart --yes
     if (-not ($out -match 'will be reopened at the next sign-in')) { $failures += "restart: $out" }
     if (-not (Test-Path $snapshot) -or -not (Get-Pending)) { $failures += 'restart did not save a marked snapshot' }
     $entry = Get-Entry $runOnceKey
@@ -233,10 +235,18 @@ try {
     [IO.File]::WriteAllText($snapshot, ($json | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
     Close-Test
 
+    $before = @(Get-Process reopenerw -ErrorAction SilentlyContinue | ForEach-Object Id)
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    [void](Invoke-Background '--autostart')   # hands over and returns at once
+    [void](Invoke-Background '--autostart')   # hands over to the tray and returns at once
     $handover = $timer.Elapsed.TotalSeconds
     if (-not (Wait-Until { Test-Path $lastRestore } 60000)) { throw 'the sign-in restore did not finish' }
+    $tray = @(Get-Process reopenerw -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id })
+    if ($tray.Count -ne 1) { $failures += "$($tray.Count) tray processes after the sign-in, expected 1" }
+    # Autostart is off, so the tray goes once its notification is gone; this saves the wait.
+    [void](Invoke-Background '--exit')
+    foreach ($t in $tray) {
+        if (-not $t.WaitForExit(15000)) { $failures += 'the tray did not exit when asked'; Stop-Process -Id $t.Id -Force }
+    }
     Write-Host "  next sign-in: hand-over took $([math]::Round($handover, 1)) s, restore done after $([math]::Round($timer.Elapsed.TotalSeconds, 1)) s"
     Get-Content $lastRestore | ForEach-Object { Write-Host "    $_" }
     if ($handover -gt 3) { $failures += 'the sign-in entry did not return at once' }
@@ -263,7 +273,7 @@ try {
     Remove-ItemProperty $runOnceKey -Name $valueName -ErrorAction SilentlyContinue
     $on = Invoke-Reopener autostart on
     if ((Get-Entry $runKey) -ne "`"$ExeW`" --autostart") { $failures += "autostart on wrote '$(Get-Entry $runKey)'" }
-    Invoke-Reopener restart | Out-Null
+    Invoke-Reopener restart --yes | Out-Null
     if (Get-Entry $runOnceKey) { $failures += 'with autostart on, restart still set a one-time entry' }
     $status = Invoke-Reopener status
     if (-not ($status -match 'always \(autostart is on\)')) { $failures += 'status does not show autostart on' }

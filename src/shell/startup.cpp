@@ -6,6 +6,7 @@
 #include <fstream>
 #include <optional>
 
+#include "capture/capture.h"
 #include "core/log.h"
 #include "core/oplock.h"
 #include "core/paths.h"
@@ -85,22 +86,60 @@ bool WriteEntry(const wchar_t* key, std::string* error) {
     return WriteString(key, ValueName(), SignInCommand(exe), error);
 }
 
+bool IsCancelled(const SignInHooks& hooks) { return hooks.cancel && hooks.cancel->load(); }
+
+// Sleeps, waking early to stop when cancelled. False when cancelled.
+bool Pause(DWORD ms, const SignInHooks& hooks) {
+    const ULONGLONG deadline = GetTickCount64() + ms;
+    while (GetTickCount64() < deadline) {
+        if (IsCancelled(hooks)) return false;
+        Sleep(100);
+    }
+    return !IsCancelled(hooks);
+}
+
 // The taskbar existing is the sign that the shell can be asked about virtual desktops.
-void WaitForShell() {
+bool WaitForShell(const SignInHooks& hooks) {
     const ULONGLONG deadline = GetTickCount64() + kShellWaitMs;
     while (GetTickCount64() < deadline) {
-        if (GetShellWindow() && FindWindowW(L"Shell_TrayWnd", nullptr)) return;
-        Sleep(250);
+        if (GetShellWindow() && FindWindowW(L"Shell_TrayWnd", nullptr)) return true;
+        if (!Pause(250, hooks)) return false;
     }
     log::Warn("the taskbar did not appear within {} s; going ahead anyway", kShellWaitMs / 1000);
+    return !IsCancelled(hooks);
 }
+
+}  // namespace
 
 void WriteLastRestore(const std::string& text) {
     std::ofstream out(LastRestorePath(), std::ios::binary | std::ios::trunc);
     if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
 }
 
-}  // namespace
+std::optional<Snapshot> SaveForExit(std::string* error) {
+    OperationLock lock;
+    if (!lock.Held()) {
+        *error = "another save or restore is already running";
+        return std::nullopt;
+    }
+    Snapshot snapshot = CaptureSnapshot();
+    snapshot.pending = true;
+    const std::filesystem::path path = SnapshotPath();
+    if (!SaveSnapshot(path, snapshot, error)) return std::nullopt;
+    // Something has to run at the next sign-in. With autostart on, that is already so.
+    if (!IsAutostartOn() && !ArmOnce(error)) {
+        *error = "could not arrange for the layout to be reopened at sign-in: " + *error;
+        DisarmExit();
+        return std::nullopt;
+    }
+    return snapshot;
+}
+
+void DisarmExit() {
+    std::string error;
+    if (!SetPending(SnapshotPath(), false, &error)) log::Error("could not clear the mark: {}", error);
+    DisarmOnce();
+}
 
 SignInDecision DecideSignIn(const Snapshot& snapshot, const LogonIdentity& now) {
     if (!snapshot.pending) return SignInDecision::NotPending;
@@ -159,29 +198,31 @@ bool SetPending(const std::filesystem::path& snapshotPath, bool pending, std::st
 
 std::filesystem::path LastRestorePath() { return DataDir() / L"last-restore.txt"; }
 
-int RunSignInRestore() {
+SignInResult RunSignInRestore(const SignInHooks& hooks) {
+    SignInResult result;
     // Another Reopener may be mid-save; give it a moment rather than racing it.
     OperationLock lock(10000);
     if (!lock.Held()) {
         log::Warn("sign-in: another save or restore is running; nothing done");
-        return 1;
+        result.code = 1;
+        return result;
     }
 
     const std::filesystem::path path = SnapshotPath();
     std::string error;
-    const std::optional<Snapshot> saved = LoadSnapshot(path, &error);
+    std::optional<Snapshot> saved = LoadSnapshot(path, &error);
     if (!saved) {
         log::Info("sign-in: nothing to reopen ({})", error);
-        return 0;
+        return result;
     }
     switch (DecideSignIn(*saved, CurrentLogonIdentity())) {
         case SignInDecision::NotPending:
             log::Info("sign-in: the saved layout is not marked for reopening");
-            return 0;
+            return result;
         case SignInDecision::SameSession:
             log::Info("sign-in: the saved layout is marked but was saved in this sign-in; "
                       "nothing done");
-            return 0;
+            return result;
         case SignInDecision::Restore:
             break;
     }
@@ -190,33 +231,48 @@ int RunSignInRestore() {
     // is never reopened at a later sign-in.
     if (!SetPending(path, false, &error)) {
         log::Error("sign-in: could not clear the mark, so nothing is reopened: {}", error);
-        return 1;
+        result.code = 1;
+        return result;
     }
     log::Info("sign-in: reopening the layout saved {}", saved->capturedAt);
+    result.restored = true;
 
-    WaitForShell();
     // Apps that start themselves, and those Windows brings back, need a moment to show their
     // windows; started too early, they would be started twice.
     const bool overlap = WindowsRestartsApps() || ExplorerReopensFolders();
-    Sleep(overlap ? kGraceOverlapMs : kGraceMs);
+    if (!WaitForShell(hooks) || !Pause(overlap ? kGraceOverlapMs : kGraceMs, hooks)) {
+        log::Warn("sign-in: cancelled before anything was started");
+        result.report.cancelled = true;
+        result.saved = std::move(saved);
+        WriteLastRestore(std::format("Sign-in restore, {}: cancelled before anything was started.\n",
+                                     NowIso8601Utc()));
+        return result;
+    }
+    if (hooks.starting) hooks.starting();
 
     std::string progress;
     RestoreOptions options;
     options.minAppearTimeoutMs = kSignInAppearMs;
-    options.progress = [&progress](const std::string& line) {
+    options.cancel = hooks.cancel;
+    options.counts = hooks.counts;
+    options.progress = [&progress, &hooks](const std::string& line) {
         log::Info("sign-in: {}", line);
         progress += line + "\n";
+        if (hooks.progress) hooks.progress(line);
     };
     const ULONGLONG started = GetTickCount64();
-    const RestoreReport report = RestoreAll(*saved, options);
+    result.report = RestoreAll(*saved, options);
     const double seconds = static_cast<double>(GetTickCount64() - started) / 1000.0;
 
     std::string text = std::format("Reopened at sign-in, {} (layout saved {}), in {:.1f} s\n\n",
                                    NowIso8601Utc(), saved->capturedAt, seconds);
     if (!progress.empty()) text += progress + "\n";
-    text += FormatRestoreReport(*saved, report, ReportStyle{});
+    text += result.report.cancelled ? std::string("Cancelled: windows were left where they are.\n")
+                                    : FormatRestoreReport(*saved, result.report, ReportStyle{});
     WriteLastRestore(text);
-    return RestoreFailed(report, /*dryRun=*/false) ? 1 : 0;
+    result.code = result.report.cancelled || RestoreFailed(result.report, /*dryRun=*/false) ? 1 : 0;
+    result.saved = std::move(saved);
+    return result;
 }
 
 }  // namespace reopener

@@ -39,23 +39,28 @@ Three equivalent entry points:
 
 1. Tray icon menu: **Restart and reopen**, **Shut down and reopen**, **Sign out and reopen**.
 2. A global hotkey (configurable, off by default) that opens the confirm dialog.
-3. Command line: `reopener restart`, `reopener shutdown`, `reopener signout`. These can be pinned
-   to Start or the taskbar as shortcuts.
+3. Command line: `reopener restart`, `reopener shutdown`, `reopener signout`, and the same
+   words after `reopenerw.exe`, which has no console and so suits a shortcut pinned to Start
+   or the taskbar.
 
-Each one opens a confirm dialog before anything happens:
+Each one opens a confirm dialog before anything happens (on the command line, `--yes` skips
+it and `--dry-run` prints it instead):
 
 ```
 Reopen 14 windows on 2 desktops when you sign back in?
 
-  Will be reopened      Chrome (3), Cursor (2), Unity (2), File Explorer (4), ...
-  Position only         Unity Hub, SourceTree, Docker Desktop
-  Can't be reopened     Task Manager (runs as administrator)
+  Reopened as they were:     Google Chrome (3), Cursor (2), Unity (2), File Explorer (4), ...
+  Started again and placed:  Unity Hub, Sourcetree, Docker Desktop
+  Not reopened:
+      Task Manager: it runs as administrator
 
                                    [ Restart ]  [ Cancel ]
 ```
 
-(The dialog and the tray arrive in M7. Until then the command line acts at once, and
-`--dry-run` shows what it would do.)
+The groups come from asking each app's adapter what it would do at the next sign-in, with
+every window closed: "as they were" is an adapter that brings back folders, projects or tabs
+(or a launch command from `config.json`); "started again" is the generic relaunch, where what
+the window shows is up to the app.
 
 On confirm the app captures the snapshot, marks it pending, and asks Windows to shut down the
 normal way. It never forces apps closed: an app with unsaved work blocks shutdown exactly as it
@@ -83,7 +88,8 @@ they are.
 | `reopener restore --dry-run` | Print the restore plan and do nothing. |
 | `reopener restore --only <text>` | Restore only windows whose title or app name contains the text. |
 | `reopener restore --timeout <s>` | Seconds to wait for a started app's first window. |
-| `reopener restart`, `shutdown`, `signout` | Save, mark the layout for reopening, and ask Windows to go. `--dry-run` does none of it. |
+| `reopener restart`, `shutdown`, `signout` | Ask in the dialog, then save, mark the layout for reopening, and ask Windows to go. `--yes` skips the dialog; `--dry-run` prints what would come back and does nothing. |
+| `reopenerw` | The tray icon. `reopenerw restart` (and so on) opens its dialog; `reopenerw --exit` closes it. |
 | `reopener status` | Whether a layout is waiting to be reopened, what runs at sign-in, and overlapping Windows settings. |
 | `reopener autostart on`, `off` | Start Reopener at every sign-in, or stop that. |
 
@@ -337,10 +343,18 @@ Document restore is whatever the app does by itself when started that way.
 - **Restore:** `explorer.exe <folder>` once per missing window, whether or not other Explorer
   windows are open. A folder that no longer exists (a network or removable path) is not
   opened, because Explorer would show its default folder instead; the summary names it.
-- **Tabs:** there is no documented way to open a folder as a tab in a given window. The known
-  workaround is to send `Ctrl+T` to the window and navigate the new tab through its
-  `IWebBrowser2`. This ships after the rest (see the plan); until then extra tabs are not
-  reopened and the summary says how many were lost.
+- **Tabs:** there is no documented way to open a folder as a tab in a given window. With
+  `"explorerTabs": true` in `config.json` (off by default), when a reopened window first
+  shows up, before it is placed, the adapter posts Explorer's own new-tab command
+  (`WM_COMMAND` 0xA21B to the window; no keys, no focus needed) and points each new tab at
+  its folder through the tab's `IWebBrowser2`. The tab Explorer shows is always the one added
+  last, and no command was found that selects another, so the tab that was showing goes last
+  and the others keep their order; the summary says so when that changes anything. Tabs
+  whose folder is gone are left out. If Explorer does not add a tab, the tab on screen is
+  pointed back at the folder that was showing. With the setting off, only the tab that was
+  showing comes back, and the summary says how many were lost.
+- Closing a window that has tabs (`WM_CLOSE`, or the shell's `Quit`) closes only the tab on
+  screen; that matters to tests, not to Reopener, which closes nothing.
 - If Explorer's own "restore previous folder windows" setting is on, the adapter should launch
   nothing at sign-in and only place windows. Not built yet (M6); the setting is off on this PC.
 
@@ -408,17 +422,20 @@ tabs when started with no arguments.
 - **Running at sign-in:** `restart`, `shutdown` and `signout` set a one-time entry under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce`, which Windows runs at the next
   sign-in and removes. The standing entry under `...\Run` (`reopener autostart on`, and later
-  the tray menu) is for the tray; when it is on, no one-time entry is added. Both run
-  `reopenerw.exe --autostart`, a build of the same program with no console, which hands over
-  to a second copy of itself and returns at once.
+  the tray menu's **Start with Windows**) is for the tray; when it is on, no one-time entry is
+  added. Both run `reopenerw.exe --autostart`, a build of the same program with no console,
+  which hands over to a second copy of itself, the tray, and returns at once. The tray does
+  the sign-in restore with its icon showing progress, and stays for the session only when
+  autostart is on; otherwise it goes once its summary notification is gone.
 - **One shot:** at sign-in the snapshot is reopened only if it is marked pending and was saved
   in another sign-in (the sign-in's ID and time together). The mark is cleared before anything
   is started.
 - **Cancel detection:** the process that asked Windows to shut down owns a hidden top-level
   window. Windows asks every window whether the session may end and then tells it the
-  verdict; on "not ending" the mark and the one-time entry are cleared. As a second guard,
-  restore refuses a snapshot whose sign-in is the current one. Until the tray exists (M7) that
-  process is the command itself, so a cancel after it has been killed goes unnoticed.
+  verdict; on "not ending" the mark and the one-time entry are cleared. Both the command that
+  asked and the tray, when it runs, listen; the tray clears a mark from this sign-in whoever
+  asked, so a cancel goes unnoticed only when neither is running. As a second guard, restore
+  refuses a snapshot whose sign-in is the current one.
 - **Fast Startup:** a hybrid shutdown still ends the user session, so apps close and the next
   sign-in is a new logon session. Boot time is not used for anything, because it does not reset.
 - **At sign-in:** wait for the taskbar, then a few seconds for apps that start themselves,
@@ -440,7 +457,7 @@ src/
   adapters/   generic, explorer, chrome, cursor, unity
   shell/      CLI verbs, tray icon, confirm dialog, notifications, autostart, power
   main.cpp    reopener.exe, the command line
-  mainw.cpp   reopenerw.exe, the same without a console: what runs at sign-in
+  mainw.cpp   reopenerw.exe, no console: the tray icon, and what runs at sign-in
 tests/        unit tests for pure logic
 third_party/  nlohmann/json, doctest (single headers, vendored)
 ```
@@ -451,8 +468,14 @@ third_party/  nlohmann/json, doctest (single headers, vendored)
 - Static CRT, no installer. Copy the exe anywhere and run it.
 - Files under `%LOCALAPPDATA%\Reopener\`: `snapshot.json`, `last-restore.txt`, `config.json`,
   `logs\` (rotating).
-- `config.json` holds the hotkey, autostart flag, per-app rules (exclude, timeout, settle
-  period, custom launch command) and the argument denylist.
+- `config.json` holds the hotkey and the dialog it opens, per-app rules (exclude, timeout,
+  settle period, custom launch command) and more switch names for the argument denylist. It
+  allows comments; a problem in it is logged and shown once by the tray, and the rest is
+  still used. Autostart is not in it: the registry entry is the only record of that.
+- One tray per sign-in (per data folder, so a test's tray never meets the real one). Its
+  hidden top-level window takes requests from other Reopener processes and Windows'
+  end-of-session messages. Saves and restores run on a worker thread, which can be cancelled.
+- The tray glyph is drawn at the taskbar's icon size and theme, with no image files.
 
 ## 9. Not in v1
 
@@ -505,6 +528,6 @@ for the risky ones.
 | 2 | **Partly confirmed 2026-11-19 (M5),** in a throwaway data folder: after an end-of-session exit, one start with `--restore-last-session` restores every window of every open profile, provided the profile picker does not show at start-up. **Found false** for a Chrome that is already running: a profile opened in it gets a New Tab window. Not tried: your real profiles, and a background Chrome with no window. | End the background process first, require Chrome's "continue where you left off" setting, or ship a small companion extension. |
 | 3 | **Confirmed 2026-11-19 (M5).** Cursor's `storage.json` has the VS Code `windowsState` shape, and is rewritten whenever a window loses focus. | Parse folders from titles and recent-workspaces data instead. |
 | 4 | A Hub-launched Unity editor relaunched directly with only `-projectPath` opens licensed and normally. Still untested: M5 used a stand-in program, not a real editor. | Launch through the Hub's command line. |
-| 5 | The `Ctrl+T` plus navigate trick works for Explorer tabs on this build. | Reopen extra tabs as separate windows, or not at all (configurable). |
+| 5 | **Confirmed 2026-11-20 (M8),** without `Ctrl+T`: Explorer's new-tab command posted to the window adds a tab on build 26200, and the tab can then be navigated. The command ID is undocumented and may change with a Windows update. | Leave `explorerTabs` off: only the tab that was showing is reopened. |
 | 6 | The sign-in entry (`RunOnce`, or `Run` with autostart on) begins soon enough after sign-in to feel immediate. Untested until M6's checks are run. | Use a logon-triggered scheduled task. |
-| 7 | Windows tells a hidden window of a console program that a shutdown was cancelled (`WM_ENDSESSION` with `FALSE`). Checked only with the message sent by hand. | Detect the cancel from the tray process (M7) alone. |
+| 7 | Windows tells a hidden top-level window (of the command, or of the tray) that a shutdown was cancelled (`WM_ENDSESSION` with `FALSE`). Checked only with the message sent by hand. | Clear the mark when the tray or command is still running some minutes after the request, as the ten-minute limit already does. |

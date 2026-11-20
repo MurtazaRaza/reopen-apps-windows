@@ -31,6 +31,34 @@ std::vector<AppNeed> FindNeeds(const Snapshot& saved, const std::vector<WindowMa
     return needs;
 }
 
+LaunchPlan PlanFor(const AppRecord& app, const LaunchRequest& request, const Probe& probe,
+                   const Config& config) {
+    const AppRule* rule = FindRule(config, app);
+    if (!rule || !rule->launch) return AdapterFor(app).PlanLaunch(app, request, probe);
+
+    LaunchPlan plan;
+    if (!request.open.empty()) return plan;  // running: the command would not add windows
+    if (app.elevated) {
+        plan.refusal = "it runs as administrator";
+        return plan;
+    }
+    LaunchStep step;
+    step.exe = rule->launch->exe;
+    step.args = rule->launch->args;
+    step.cwd = rule->launch->cwd;
+    plan.steps.push_back(std::move(step));
+    return plan;
+}
+
+Timeouts TimeoutsFor(const AppRecord& app, const Config& config) {
+    Timeouts timeouts = AdapterFor(app).GetTimeouts(app);
+    if (const AppRule* rule = FindRule(config, app)) {
+        if (rule->appearTimeoutMs) timeouts.appearMs = *rule->appearTimeoutMs;
+        if (rule->settleMs) timeouts.settleMs = *rule->settleMs;
+    }
+    return timeouts;
+}
+
 std::vector<LaunchGroup> GroupSteps(const LaunchPlan& plan, const LaunchRequest& request) {
     // Only windows that were asked for and not given up on can be expected.
     std::set<size_t> expectable;

@@ -11,6 +11,7 @@
 #include "capture/process_info.h"
 #include "capture/window_enum.h"
 #include "core/cmdline.h"
+#include "core/config.h"
 #include "core/log.h"
 #include "core/strutil.h"
 #include "vdesk/vdesk_reader.h"
@@ -72,7 +73,8 @@ WindowRecord MakeWindowRecord(const LiveWindow& live, const std::vector<MonitorI
     return rec;
 }
 
-AppRecord MakeAppRecord(const ProcessInfo& process, const std::wstring& windowAumid) {
+AppRecord MakeAppRecord(const ProcessInfo& process, const std::wstring& windowAumid,
+                        const Config& config) {
     AppRecord app;
     app.pid = process.pid;
     app.exe = ToUtf8(process.exePath);
@@ -84,7 +86,7 @@ AppRecord MakeAppRecord(const ProcessInfo& process, const std::wstring& windowAu
         const std::vector<std::wstring> argv = SplitCommandLine(process.commandLine);
         std::vector<std::string> args;
         for (size_t i = 1; i < argv.size(); ++i) args.push_back(ToUtf8(argv[i]));
-        SanitizedArgs sanitized = SanitizeArgs(args);
+        SanitizedArgs sanitized = SanitizeArgs(args, config.denyArgs);
         app.launch.known = true;
         app.launch.args = std::move(sanitized.kept);
         app.launch.droppedArgs = sanitized.dropped;
@@ -115,6 +117,7 @@ Snapshot CaptureSnapshot(bool quiet) {
         snapshot.monitors.push_back(std::move(rec));
     }
 
+    const std::shared_ptr<const Config> config = ActiveConfig();
     VirtualDesktopReader desktops;
     const HWND foreground = GetForegroundWindow();
     const std::vector<LiveWindow> all = EnumerateTopLevelWindows(desktops);
@@ -156,12 +159,20 @@ Snapshot CaptureSnapshot(bool quiet) {
         auto it = appIndexByKey.find(key);
         if (it == appIndexByKey.end()) {
             const ProcessInfo process = QueryProcess(live.pid);
-            snapshot.apps.push_back(MakeAppRecord(process, windowAumid));
+            snapshot.apps.push_back(MakeAppRecord(process, windowAumid, *config));
             it = appIndexByKey.emplace(key, snapshot.apps.size() - 1).first;
         }
         snapshot.apps[it->second].windows.push_back(
             MakeWindowRecord(live, monitors, desktops, foreground, z++, windowAumid));
     }
+
+    // Apps the settings exclude are not kept at all, so they are never started or moved.
+    const size_t before = snapshot.apps.size();
+    std::erase_if(snapshot.apps, [&config](const AppRecord& app) {
+        const AppRule* rule = FindRule(*config, app);
+        return rule && rule->exclude;
+    });
+    const size_t excluded = before - snapshot.apps.size();
 
     // Each app's adapter adds what it needs to tell that app's windows apart and to reopen
     // them, and removes what must not be kept.
@@ -176,6 +187,7 @@ Snapshot CaptureSnapshot(bool quiet) {
                   "windows filtered out)",
                   snapshot.WindowCount(), snapshot.apps.size(), snapshot.desktops.size(),
                   snapshot.monitors.size(), skipped);
+        if (excluded > 0) log::Info("{} app(s) left out by config.json", excluded);
     }
     return snapshot;
 }

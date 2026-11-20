@@ -17,6 +17,7 @@ add_compile_options(/W4 /permissive- /utf-8 /EHsc)
 
 add_library(reopener_core STATIC
     src/core/cmdline.cpp
+    src/core/config.cpp
     src/core/geometry.cpp
     src/core/log.cpp
     src/core/paths.cpp
@@ -46,13 +47,18 @@ add_library(reopener_core STATIC
     src/vdesk/vdesk_controller.cpp
     src/vdesk/vdesk_reader.cpp
     src/shell/cli.cpp
+    src/shell/confirm.cpp
+    src/shell/hotkey.cpp
     src/shell/power.cpp
+    src/shell/preview.cpp
     src/shell/report.cpp
-    src/shell/startup.cpp)
+    src/shell/startup.cpp
+    src/shell/tray.cpp
+    src/shell/tray_icon.cpp)
 target_include_directories(reopener_core PUBLIC src)
 target_include_directories(reopener_core SYSTEM PUBLIC third_party)
 target_link_libraries(reopener_core PUBLIC
-    user32 advapi32 shell32 ole32 propsys dwmapi shcore secur32 ntdll userenv)
+    user32 gdi32 advapi32 shell32 ole32 propsys dwmapi shcore secur32 ntdll userenv version)
 
 add_executable(reopener
     src/main.cpp
@@ -72,6 +78,7 @@ add_executable(reopener_tests
     tests/test_main.cpp
     tests/test_adapters.cpp
     tests/test_cmdline.cpp
+    tests/test_config.cpp
     tests/test_desktop_plan.cpp
     tests/test_generic_adapter.cpp
     tests/test_geometry.cpp
@@ -79,6 +86,7 @@ add_executable(reopener_tests
     tests/test_launcher.cpp
     tests/test_layout.cpp
     tests/test_matcher.cpp
+    tests/test_preview.cpp
     tests/test_snapshot.cpp
     tests/test_startup.cpp
     tests/test_window_filter.cpp)

@@ -62,7 +62,7 @@ struct Job {
 class Restore {
 public:
     Restore(const Snapshot& saved, const RestoreOptions& options)
-        : saved_(saved), options_(options) {}
+        : saved_(saved), options_(options), config_(ActiveConfig()) {}
 
     RestoreReport Run();
 
@@ -75,6 +75,7 @@ private:
         if (options_.progress) options_.progress(line);
     }
     std::string JobName(const Job& job) const;
+    void ReportCounts();
 
     void PlanJobs(const Snapshot& live);
     void StartJob(Job& job);
@@ -85,6 +86,8 @@ private:
 
     const Snapshot& saved_;
     const RestoreOptions& options_;
+    const std::shared_ptr<const Config> config_;
+    std::pair<int, int> lastCounts_{-1, -1};
     RestoreReport report_;
     std::vector<Job> jobs_;
     MatchHints hints_;
@@ -99,6 +102,25 @@ std::string Restore::JobName(const Job& job) const {
     return std::format("{} ({})", AppName(app), app.windows[*job.wanted.begin()].title);
 }
 
+// A job that is no longer waited for counts in full, whether its windows came or not.
+void Restore::ReportCounts() {
+    if (!options_.counts || jobs_.empty()) return;
+    int done = 0;
+    int total = 0;
+    for (const Job& job : jobs_) {
+        const int wanted = static_cast<int>(job.wanted.size());
+        total += wanted;
+        if (job.waiting) {
+            done += std::min(job.arrived, wanted);
+        } else if (job.launchedAt != 0 || job.timedOut) {
+            done += wanted;
+        }
+    }
+    if (std::pair(done, total) == lastCounts_) return;
+    lastCounts_ = {done, total};
+    options_.counts(done, total);
+}
+
 void Restore::PlanJobs(const Snapshot& live) {
     const std::vector<AppNeed> needs = FindNeeds(
         saved_, MatchWindows(saved_, live),
@@ -107,8 +129,7 @@ void Restore::PlanJobs(const Snapshot& live) {
 
     for (const AppNeed& need : needs) {
         const AppRecord& app = saved_.apps[need.app];
-        const AppAdapter& adapter = AdapterFor(app);
-        LaunchPlan plan = adapter.PlanLaunch(app, need.request, probe);
+        LaunchPlan plan = PlanFor(app, need.request, probe, *config_);
 
         AppOutcome outcome;
         outcome.app = need.app;
@@ -137,7 +158,7 @@ void Restore::PlanJobs(const Snapshot& live) {
                 job.outcome = report_.apps.size();
                 job.steps = std::move(group.steps);
                 job.wanted.insert(group.windows.begin(), group.windows.end());
-                job.timeouts = adapter.GetTimeouts(app);
+                job.timeouts = TimeoutsFor(app, *config_);
                 if (options_.appearTimeoutMs > 0) job.timeouts.appearMs = options_.appearTimeoutMs;
                 job.timeouts.appearMs = std::max(job.timeouts.appearMs, options_.minAppearTimeoutMs);
                 outcome.started.insert(job.wanted.begin(), job.wanted.end());
@@ -203,7 +224,11 @@ void Restore::Watch(const std::vector<Job*>& active) {
                 ++arrived;
                 const std::uint64_t hwnd = live.apps[m.liveApp].windows[m.liveWindow].hwnd;
                 const auto [seen, fresh] = job->firstSeen.try_emplace(hwnd, now);
-                if (fresh) job->lastArrivalAt = now;
+                if (fresh) {
+                    job->lastArrivalAt = now;
+                    const AppRecord& app = saved_.apps[m.savedApp];
+                    AdapterFor(app).Arrived(app, app.windows[m.savedWindow], hwnd);
+                }
 
                 int& passes = job->passes[hwnd];
                 const bool settled = now - seen->second >= job->timeouts.settleMs;
@@ -230,6 +255,7 @@ void Restore::Watch(const std::vector<Job*>& active) {
                 job->waiting = false;
             }
         }
+        ReportCounts();
 
         if (!toPlace.empty()) {
             PlaceOptions place;
@@ -416,6 +442,7 @@ RestoreReport Restore::Run() {
     place.desktopMethod = options_.desktopMethod;
 
     if (!options_.dryRun && !jobs_.empty()) {
+        ReportCounts();
         VirtualDesktopController desktops(options_.desktopMethod);
         if (desktops.Method() == DesktopMethod::Keyboard) {
             RunPerDesktop(live, desktops);
@@ -437,6 +464,10 @@ RestoreReport Restore::Run() {
         report_.cancelled = true;
         log::Warn("restore cancelled");
         return std::move(report_);
+    }
+
+    if (options_.counts && !options_.dryRun && !jobs_.empty() && lastCounts_.second > 0) {
+        options_.counts(lastCounts_.second, lastCounts_.second);
     }
 
     // One pass over everything: windows that were open all along, final stacking order, the

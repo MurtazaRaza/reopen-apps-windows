@@ -1,7 +1,11 @@
 #include <doctest/doctest.h>
 
+#include <cstdio>
+#include <filesystem>
 #include <map>
 #include <set>
+
+#include "core/config.h"
 
 #include "adapters/chrome_adapter.h"
 #include "adapters/cursor_adapter.h"
@@ -126,6 +130,35 @@ TEST_CASE("Explorer reopens the active tab and says the others are lost") {
     CHECK(plan.steps[0].args == Args{"C:\\b"});
     REQUIRE(plan.notes.contains(0));
     CHECK(plan.notes.at(0) == "2 other tabs were not reopened");
+}
+
+TEST_CASE("with explorerTabs, the other tabs come first and the one that was showing last") {
+    const auto exists = [](const std::string& f) { return f != "C:\\gone"; };
+    CHECK(ExplorerTabPlan(Folder({"C:\\a", "C:\\b", "C:\\c"}, 1), exists) ==
+          Args{"C:\\a", "C:\\c", "C:\\b"});
+    CHECK(ExplorerTabPlan(Folder({"C:\\a", "C:\\b"}, 1), exists) == Args{"C:\\a", "C:\\b"});
+    CHECK(ExplorerTabPlan(Folder({"C:\\a", "C:\\gone", "C:\\c"}, 0), exists) == Args{"C:\\c", "C:\\a"});
+    CHECK(ExplorerTabPlan(Folder({"C:\\a", "C:\\gone"}, 0), exists).empty());  // nothing to add
+    CHECK(ExplorerTabPlan(Folder({"C:\\a"}, 0), exists).empty());
+    CHECK(ExplorerTabPlan(Folder({"C:\\a", "C:\\b"}, -1), exists) == Args{"C:\\b", "C:\\a"});
+
+    // The notes then say what differs.
+    {
+        std::FILE* file = nullptr;
+        REQUIRE(_wfopen_s(&file, ConfigPath().c_str(), L"wb") == 0);
+        std::fputs("{ \"explorerTabs\": true }", file);
+        std::fclose(file);
+        REQUIRE(ReloadConfig().empty());
+    }
+    const AppRecord app = Explorer({Folder({"C:\\a", "C:\\b", "C:\\c"}, 2), Folder({"C:\\a", "C:\\b"}, 0),
+                                    Folder({"C:\\a", "C:\\gone", "C:\\c"}, 2)});
+    const LaunchPlan plan = ExplorerAdapter().PlanLaunch(
+        app, Request({0, 1, 2}), ProbeWith({"C:\\a", "C:\\b", "C:\\c"}));
+    CHECK(!plan.notes.contains(0));  // all back, and the one showing was the last already
+    CHECK(plan.notes.at(1) == "the tab that was showing is now the last");
+    CHECK(plan.notes.at(2) == "1 tab not reopened: its folder is gone");
+    std::filesystem::remove(ConfigPath());
+    ReloadConfig();
 }
 
 TEST_CASE("Explorer windows without a recorded folder are skipped with a reason") {

@@ -38,7 +38,7 @@ std::vector<std::wstring> SplitCommandLine(const std::wstring& commandLine) {
     return out;
 }
 
-bool IsSecretSwitch(std::string_view arg) {
+bool IsSecretSwitch(std::string_view arg, const std::vector<std::string>& extra) {
     if (!IsSwitch(arg)) return false;
 
     std::string_view name = arg;
@@ -49,14 +49,18 @@ bool IsSecretSwitch(std::string_view arg) {
     for (std::string_view needle : kSecretNeedles) {
         if (lower.find(needle) != std::string::npos) return true;
     }
+    for (const std::string& needle : extra) {
+        if (!needle.empty() && lower.find(needle) != std::string::npos) return true;
+    }
     return false;
 }
 
-SanitizedArgs SanitizeArgs(const std::vector<std::string>& args) {
+SanitizedArgs SanitizeArgs(const std::vector<std::string>& args,
+                           const std::vector<std::string>& extra) {
     SanitizedArgs result;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& arg = args[i];
-        if (!IsSecretSwitch(arg)) {
+        if (!IsSecretSwitch(arg, extra)) {
             result.kept.push_back(arg);
             continue;
         }
