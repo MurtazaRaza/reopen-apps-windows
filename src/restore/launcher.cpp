@@ -19,7 +19,9 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 void AppendQuoted(std::wstring& out, const std::wstring& arg) {
-    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+    // Commas and semicolons need no quotes for a standard parser, but explorer.exe splits its
+    // command line on them.
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\",;") == std::wstring::npos) {
         out += arg;
         return;
     }

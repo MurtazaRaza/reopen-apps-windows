@@ -5,6 +5,7 @@
 #include <map>
 #include <string>
 
+#include "adapters/adapter.h"
 #include "capture/logon.h"
 #include "capture/monitors.h"
 #include "capture/process_info.h"
@@ -37,8 +38,10 @@ Rect WorkspaceToScreen(const Rect& r, const MonitorInfo& monitor) {
 }
 
 WindowRecord MakeWindowRecord(const LiveWindow& live, const std::vector<MonitorInfo>& monitors,
-                              const VirtualDesktopReader& desktops, HWND foreground, int z) {
+                              const VirtualDesktopReader& desktops, HWND foreground, int z,
+                              const std::wstring& aumid) {
     WindowRecord rec;
+    rec.aumid = ToUtf8(aumid);
     rec.title = ToUtf8(live.facts.title);
     rec.cls = ToUtf8(live.facts.cls);
     rec.hwnd = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(live.hwnd));
@@ -157,7 +160,15 @@ Snapshot CaptureSnapshot(bool quiet) {
             it = appIndexByKey.emplace(key, snapshot.apps.size() - 1).first;
         }
         snapshot.apps[it->second].windows.push_back(
-            MakeWindowRecord(live, monitors, desktops, foreground, z++));
+            MakeWindowRecord(live, monitors, desktops, foreground, z++, windowAumid));
+    }
+
+    // Each app's adapter adds what it needs to tell that app's windows apart and to reopen
+    // them, and removes what must not be kept.
+    for (AppRecord& app : snapshot.apps) {
+        const AppAdapter& adapter = AdapterFor(app);
+        app.adapter = adapter.Name();
+        adapter.Capture(app);
     }
 
     if (!quiet) {

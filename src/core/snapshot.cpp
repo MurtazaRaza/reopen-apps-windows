@@ -73,6 +73,8 @@ Json ToJson(const WindowRecord& w) {
            {"z", w.z},
            {"foreground", w.foreground},
            {"hwnd", w.hwnd}};
+    if (!w.aumid.empty()) j["aumid"] = w.aumid;
+    if (!w.data.empty()) j["adapterData"] = w.data;
     return j;
 }
 
@@ -92,6 +94,8 @@ WindowRecord WindowFromJson(const Json& j) {
     w.z = j.value("z", 0);
     w.foreground = j.value("foreground", false);
     w.hwnd = j.value("hwnd", std::uint64_t{0});
+    w.aumid = j.value("aumid", "");
+    if (auto it = j.find("adapterData"); it != j.end() && it->is_object()) w.data = *it;
     return w;
 }
 

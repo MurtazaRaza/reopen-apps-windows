@@ -25,56 +25,121 @@ WindowMatch Open(size_t app, size_t window) {
 
 const auto kAll = [](size_t, size_t) { return true; };
 
+using Indexes = std::vector<size_t>;
+
+LaunchStep Step(std::string exe, Indexes windows = {}) {
+    LaunchStep step;
+    step.exe = std::move(exe);
+    step.windows = std::move(windows);
+    return step;
+}
+
 }  // namespace
 
-TEST_CASE("an app with no window open is launched") {
-    const std::vector<AppNeed> needs = DecideLaunches(Saved({2}), {}, kAll);
+TEST_CASE("an app with no window open has all of them missing") {
+    const std::vector<AppNeed> needs = FindNeeds(Saved({2}), {}, kAll);
     REQUIRE(needs.size() == 1);
     CHECK(needs[0].app == 0);
-    CHECK(needs[0].missing == 2);
-    CHECK(needs[0].open == 0);
-    CHECK(needs[0].decision == LaunchDecision::Launch);
+    CHECK(needs[0].request.missing == Indexes{0, 1});
+    CHECK(needs[0].request.open.empty());
 }
 
 TEST_CASE("an app with every window open needs nothing") {
-    CHECK(DecideLaunches(Saved({2}), {Open(0, 0), Open(0, 1)}, kAll).empty());
-    CHECK(DecideLaunches(Saved({}), {}, kAll).empty());
+    CHECK(FindNeeds(Saved({2}), {Open(0, 0), Open(0, 1)}, kAll).empty());
+    CHECK(FindNeeds(Saved({}), {}, kAll).empty());
 }
 
-TEST_CASE("an app with some windows open is not launched again") {
-    const std::vector<AppNeed> needs = DecideLaunches(Saved({3}), {Open(0, 1)}, kAll);
+TEST_CASE("an app with some windows open reports both kinds") {
+    const std::vector<AppNeed> needs = FindNeeds(Saved({3}), {Open(0, 1)}, kAll);
     REQUIRE(needs.size() == 1);
-    CHECK(needs[0].missing == 2);
-    CHECK(needs[0].open == 1);
-    CHECK(needs[0].decision == LaunchDecision::AlreadyRunning);
+    CHECK(needs[0].request.missing == Indexes{0, 2});
+    CHECK(needs[0].request.open == Indexes{1});
 }
 
-TEST_CASE("each saved app is decided separately") {
+TEST_CASE("each saved app is looked at separately") {
     // Two editors saved as two processes: one is open, the other is not.
-    const std::vector<AppNeed> needs = DecideLaunches(Saved({1, 1, 2}), {Open(0, 0)}, kAll);
+    const std::vector<AppNeed> needs = FindNeeds(Saved({1, 1, 2}), {Open(0, 0)}, kAll);
     REQUIRE(needs.size() == 2);
     CHECK(needs[0].app == 1);
-    CHECK(needs[0].decision == LaunchDecision::Launch);
+    CHECK(needs[0].request.open.empty());
     CHECK(needs[1].app == 2);
-    CHECK(needs[1].missing == 2);
+    CHECK(needs[1].request.missing.size() == 2);
 }
 
 TEST_CASE("windows outside the filter are not asked for but still count as open") {
     const auto onlyFirst = [](size_t, size_t window) { return window == 0; };
 
-    // The wanted window is missing and nothing is open: launch for that one window.
-    std::vector<AppNeed> needs = DecideLaunches(Saved({2}), {}, onlyFirst);
+    // The wanted window is missing and nothing is open.
+    std::vector<AppNeed> needs = FindNeeds(Saved({2}), {}, onlyFirst);
     REQUIRE(needs.size() == 1);
-    CHECK(needs[0].missing == 1);
-    CHECK(needs[0].decision == LaunchDecision::Launch);
+    CHECK(needs[0].request.missing == Indexes{0});
+    CHECK(needs[0].request.open.empty());
 
-    // The wanted window is missing but an unwanted one is open: the app is running.
-    needs = DecideLaunches(Saved({2}), {Open(0, 1)}, onlyFirst);
+    // The wanted window is missing but an unwanted one is open: the adapter is told.
+    needs = FindNeeds(Saved({2}), {Open(0, 1)}, onlyFirst);
     REQUIRE(needs.size() == 1);
-    CHECK(needs[0].decision == LaunchDecision::AlreadyRunning);
+    CHECK(needs[0].request.open == Indexes{1});
 
     // Only the unwanted window is missing: nothing to do.
-    CHECK(DecideLaunches(Saved({2}), {Open(0, 0)}, onlyFirst).empty());
+    CHECK(FindNeeds(Saved({2}), {Open(0, 0)}, onlyFirst).empty());
+}
+
+TEST_CASE("steps that name no windows share one group expecting everything missing") {
+    LaunchPlan plan;
+    plan.steps = {Step("a.exe"), Step("b.exe")};
+    LaunchRequest request;
+    request.missing = {0, 2, 3};
+
+    const std::vector<LaunchGroup> groups = GroupSteps(plan, request);
+    REQUIRE(groups.size() == 1);
+    CHECK(groups[0].steps.size() == 2);
+    CHECK(groups[0].windows == Indexes{0, 2, 3});
+}
+
+TEST_CASE("a step that names its windows is waited for by itself") {
+    LaunchPlan plan;
+    plan.steps = {Step("open.exe", {0}), Step("open.exe", {2})};
+    LaunchRequest request;
+    request.missing = {0, 2};
+
+    const std::vector<LaunchGroup> groups = GroupSteps(plan, request);
+    REQUIRE(groups.size() == 2);
+    CHECK(groups[0].windows == Indexes{0});
+    CHECK(groups[1].windows == Indexes{2});
+    CHECK(groups[1].steps.size() == 1);
+}
+
+TEST_CASE("skipped windows are expected from no group") {
+    LaunchPlan plan;
+    plan.steps = {Step("app.exe")};
+    plan.skipped[1] = "cannot come back";
+    LaunchRequest request;
+    request.missing = {0, 1};
+    CHECK(GroupSteps(plan, request)[0].windows == Indexes{0});
+
+    // Nor is a window that was not asked for, whatever a step claims.
+    LaunchPlan named;
+    named.steps = {Step("app.exe", {0, 5})};
+    CHECK(GroupSteps(named, request)[0].windows == Indexes{0});
+}
+
+TEST_CASE("named and unnamed steps mix: the shared group takes what is left and goes first") {
+    LaunchPlan plan;
+    plan.steps = {Step("one.exe", {1}), Step("rest.exe")};
+    LaunchRequest request;
+    request.missing = {0, 1, 2};
+
+    const std::vector<LaunchGroup> groups = GroupSteps(plan, request);
+    REQUIRE(groups.size() == 2);
+    CHECK(groups[0].steps[0].exe == "rest.exe");
+    CHECK(groups[0].windows == Indexes{0, 2});
+    CHECK(groups[1].windows == Indexes{1});
+}
+
+TEST_CASE("a plan with no steps has no groups") {
+    LaunchRequest request;
+    request.missing = {0};
+    CHECK(GroupSteps(LaunchPlan{}, request).empty());
 }
 
 TEST_CASE("JudgeWait waits for the first window up to the appearance timeout") {
@@ -104,4 +169,6 @@ TEST_CASE("JudgeWait is complete once every window is there") {
     Timeouts t;
     CHECK(JudgeWait(WaitState{2, 2, 0, 500}, t, 999999) == WaitVerdict::Complete);
     CHECK(JudgeWait(WaitState{1, 3, 0, 500}, t, 600) == WaitVerdict::Complete);
+    // A group that expects nothing (every window skipped) never waits.
+    CHECK(JudgeWait(WaitState{0, 0, 0, 0}, t, 1) == WaitVerdict::Complete);
 }

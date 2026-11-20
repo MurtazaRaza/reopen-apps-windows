@@ -22,7 +22,12 @@ add_library(reopener_core STATIC
     src/core/paths.cpp
     src/core/snapshot.cpp
     src/core/strutil.cpp
+    src/adapters/adapters.cpp
+    src/adapters/chrome_adapter.cpp
+    src/adapters/cursor_adapter.cpp
+    src/adapters/explorer_adapter.cpp
     src/adapters/generic_adapter.cpp
+    src/adapters/unity_adapter.cpp
     src/capture/capture.cpp
     src/capture/logon.cpp
     src/capture/monitors.cpp
@@ -40,7 +45,10 @@ add_library(reopener_core STATIC
     src/restore/window_watcher.cpp
     src/vdesk/vdesk_controller.cpp
     src/vdesk/vdesk_reader.cpp
-    src/shell/cli.cpp)
+    src/shell/cli.cpp
+    src/shell/power.cpp
+    src/shell/report.cpp
+    src/shell/startup.cpp)
 target_include_directories(reopener_core PUBLIC src)
 target_include_directories(reopener_core SYSTEM PUBLIC third_party)
 target_link_libraries(reopener_core PUBLIC
@@ -52,9 +60,17 @@ add_executable(reopener
     res/reopener.manifest)
 target_link_libraries(reopener PRIVATE reopener_core)
 
+# The same program without a console, for what runs at sign-in: nothing may flash on screen.
+add_executable(reopenerw WIN32
+    src/mainw.cpp
+    res/reopener.rc
+    res/reopener.manifest)
+target_link_libraries(reopenerw PRIVATE reopener_core)
+
 enable_testing()
 add_executable(reopener_tests
     tests/test_main.cpp
+    tests/test_adapters.cpp
     tests/test_cmdline.cpp
     tests/test_desktop_plan.cpp
     tests/test_generic_adapter.cpp
@@ -64,6 +80,10 @@ add_executable(reopener_tests
     tests/test_layout.cpp
     tests/test_matcher.cpp
     tests/test_snapshot.cpp
+    tests/test_startup.cpp
     tests/test_window_filter.cpp)
 target_link_libraries(reopener_tests PRIVATE reopener_core)
 add_test(NAME unit COMMAND reopener_tests)
+
+# A stand-in window for the smoke tests that must not start a real app (tests/smoke/unity.ps1).
+add_executable(fakeapp WIN32 tests/helpers/fake_app.cpp res/reopener.manifest)

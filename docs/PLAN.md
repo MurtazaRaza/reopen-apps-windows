@@ -14,7 +14,102 @@ Each milestone ends with a check that can be run by hand on this PC.
 | M2 Placement | Done 2026-11-19. Smoke test (`tests\smoke\place-only.ps1`) restores four scrambled windows to 0 px, with show state, stacking order and focus. Not verified: a real monitor change (unit tests only), and a real unfiltered restore on a full desktop (dry run only). |
 | M3 Virtual desktops | Done 2026-11-19. The spike passed: the internal interfaces work on build 26200. Smoke test (`tests\smoke\desktops.ps1`) moves three windows back to their desktops, re-adds a removed desktop, and switches the screen. Not verified: the automatic fall-back when the internal interfaces are missing (only the forced keyboard method was run), an Explorer restart mid-run, and a real unfiltered restore on a full desktop. |
 | M4 Launch and generic adapter | Done 2026-11-19. Smoke test (`tests\smoke\relaunch.ps1`) closes three throwaway apps and `restore` starts each exactly once, in place, including one minimised and one on another desktop; it also covers a no-op second run, the keyboard method, an app that shows no window and a missing program. Calculator was reopened by app ID and Ctrl+C was checked, both by hand. Not verified: the check as written below, because it means closing your SourceTree, Docker Desktop, Unity Hub and Claude (their launch rules are unit-tested only); a launcher that hands over to another program; and an app that moves its own window after it appears. |
-| M5 onward | Not started. |
+| M5 Dedicated adapters | Done 2026-11-19, each checked as far as it can be without closing your own apps. Explorer: real windows closed and reopened (`tests\smoke\explorer.ps1`). Cursor: two extra windows in the running Cursor, one closed and reopened (`cursor.ps1`). Chrome: a second Chrome in a throwaway data folder with two profiles, ended the way Windows ends it and restored (`chrome.ps1`). Unity: a stand-in program named `Unity.exe` (`unity.ps1`). Not verified: a real Unity editor started with only `-projectPath`; Cursor and your real Chrome started from fully closed; an Explorer window with several tabs; Chrome with a background process and no window. All of these need your apps closed and are re-checked in M6. |
+| M6 Shutdown and sign-in | Built 2026-11-20; **the five checks below have not been run**, because each one signs you out or restarts the PC. What ran instead is `tests\smoke\signin.ps1`, with Windows not asked to do anything: the layout is saved and marked, a one-time sign-in entry is set, a cancelled shutdown clears both, a confirmed one keeps both, the next sign-in (faked by editing the snapshot) reopens the closed windows once, and a second sign-in reopens nothing. Not verified: Windows really ending the session on `reopener restart`, `shutdown` and `signout`; Windows really running the sign-in entry; the cancel message arriving from the real "apps are preventing shutdown" screen; and every adapter after a real shutdown. |
+| M7 onward | Not started. |
+
+### Findings from M6 that later milestones must use
+
+- **Restart-and-reopen needs no standing autostart.** `restart`, `shutdown` and `signout` set a
+  one-time entry (the `RunOnce` key), which Windows runs at the next sign-in and removes.
+  `autostart on` sets the standing entry (the `Run` key) that the tray will need in M7; with
+  it on, no one-time entry is added.
+- **There is a second program, `reopenerw.exe`,** the same code without a console, so that
+  nothing flashes at sign-in. The sign-in entry runs `reopenerw --autostart`, which hands
+  over to a second copy and returns at once; Windows may wait for a sign-in program to finish
+  before starting the next one, and a restore can take minutes. The tray icon goes into this
+  program in M7, which settles the question M1 left open.
+- **The mark comes off before anything is started,** so a crash mid-restore cannot make the
+  same layout reopen at a later sign-in.
+- **A sign-in is identified by its ID and its time together.** Session IDs count up from each
+  boot and can repeat; the sign-in time does not.
+- **Cancel is detected by a hidden window.** `reopener restart` stays alive after asking
+  Windows, answers "yes" to the end-of-session question, and clears the mark and the one-time
+  entry if Windows then says the session is not ending. Checked with the messages sent by
+  hand; not yet with a real cancelled shutdown. If the Reopener process is gone before a
+  cancel (killed, or its console closed), the mark stays, and a later restart from the Start
+  menu would reopen the old layout. The tray process in M7 closes most of that gap, since it
+  is not tied to a console.
+- **At sign-in the restore waits** for the taskbar, then 3 s (12 s when Windows' own "restart
+  apps" or Explorer's "restore previous folder windows" is on) so that apps which start
+  themselves are seen as running, and gives every app at least 120 s to show its first
+  window. All three numbers are guesses until the real checks have run.
+- **Both overlapping Windows settings are off on this PC**, and Fast Startup is on, so
+  "shut down" takes the hybrid path.
+- **The result of a sign-in restore is written to `last-restore.txt`** in the data folder,
+  since there is no console to print it to. `reopener status` points at it.
+- **Test hooks:** `REOPENER_SIMULATE_EXIT` (Windows is not asked; `wait` still waits for the
+  verdict), `REOPENER_STARTUP_VALUE` (another registry value name) and the existing
+  `REOPENER_DATA_DIR`.
+
+### Findings from M5 that later milestones must use
+
+- **The adapter interface grew three things.** A capture hook (runs on every capture, also the
+  ones a restore takes of the current state, so both sides of a match carry the same data), a
+  match hook that can veto a pairing or add to its score, and a launch plan that is given the
+  list of missing and open windows and may name which windows each command brings back.
+  "Start it only when none of its windows is open" is now the generic adapter's rule, not the
+  restore's.
+- **A window that is provably the same one skips the veto.** Same process, same sign-in, same
+  handle: it is the saved window even if it has since moved to another folder. It is put back
+  in place but not navigated back.
+- **Commands that name their windows are waited for separately.** Three Explorer windows are
+  three waits, so a slow or failed one does not hold the others, and with the keyboard desktop
+  method each can be started on its own desktop.
+- **Explorer.** `IShellWindows` gives one entry per tab; the folder is read as a parsing name,
+  so This PC comes back as well as paths. `explorer.exe <folder>` opens a new window even for
+  a folder that is already open. Such a window gets a process of its own, while one opened by
+  hand belongs to the shell process; both are saved and matched the same way. A folder that
+  no longer exists is not opened (Explorer would show its default folder instead) and is
+  reported. explorer.exe splits its command line on commas, so arguments with a comma or
+  semicolon are now quoted. Three windows were back in 3.6 to 4 s.
+- **Explorer's own "restore previous folder windows" setting is off on this PC** and is not
+  read yet. M6 has to: at sign-in it would open the same folders a moment after Reopener.
+- **Unity.** Only the project path is kept at capture; the Hub's licensing and session
+  arguments never reach the snapshot (checked with a made-up secret). An editor on another
+  project is no longer taken for the saved one. The wait for the first window is 10 minutes.
+- **Cursor writes its window list when a window loses focus**, not only at exit, so
+  `storage.json` is current enough to read at capture (assumption 3 holds). Each window gets
+  the folder whose name its title carries. A new Cursor window is titled just "Cursor" for a
+  second or two before its folder name appears; it is placed on sight anyway.
+- **Cursor has two launch paths.** Everything closed and everything wanted: one start with no
+  arguments, and Cursor reopens its own windows (not run yet). Otherwise each missing folder
+  is opened with `--new-window <folder>`, which works in the running Cursor (run).
+- **Chrome restores a session only at start-up.** Found by trying, in a throwaway data folder
+  with two profiles and Chrome's default "open the New Tab page" setting:
+  - `--restore-last-session` brings back the windows and tabs of the last exit (assumption 2
+    holds for a Chrome that is closed);
+  - with a profile named, only that profile comes back;
+  - with no profile named, every profile that was open comes back, unless the profile picker
+    is set to show at start-up, in which case the picker shows and nothing is restored;
+  - a profile opened in a Chrome that is already running gets a New Tab window, never its
+    session, whatever switches are passed.
+  So: one start with no profile named when the picker is off (it is off on this PC), one
+  profile only when it is on (the others are reported, with the fix), and nothing at all when
+  Chrome is already running.
+- **Chrome exits cleanly on the end-session messages** (`WM_QUERYENDSESSION`, `WM_ENDSESSION`)
+  sent to its windows, which is how the smoke test stands in for a shutdown.
+- **Chrome windows carry their profile.** The app user model ID is now saved per window
+  (`Chrome.UserData.Profile1`); windows of different profiles, or of a Chrome running from
+  another data folder, are never paired.
+- **Still open for Chrome:** a Chrome that stays in the background with no window (the start
+  would land in the running process and restore nothing), and an unclean exit. If the first
+  matters in practice, the choices are to end the background process before starting Chrome,
+  or the companion extension; that decision comes back to you after M6 shows what a real
+  shutdown leaves behind.
+- **A stand-in app exists for tests** (`fakeapp.exe`, built with the project). Copied to a
+  file called `Unity.exe` it has Unity's window class and a title that starts with the project
+  name.
 
 ### Findings from M4 that later milestones must use
 
@@ -218,6 +313,24 @@ dedicated adapter lands.
 Adapter checks here close each app normally. That is close to, but not the same as, the app
 being closed by Windows at shutdown, so every adapter is re-checked in M6.
 
+As run, the checks did not close your own apps. They used throwaway windows of the real
+Explorer, Cursor and Chrome, and a stand-in for Unity; see the status table for what that
+leaves unverified. To run the checks as written above, by hand:
+
+```powershell
+build\debug\reopener.exe save
+```
+
+Close Cursor, Chrome, one Unity editor and an Explorer window, then:
+
+```powershell
+build\debug\reopener.exe restore --dry-run
+```
+
+```powershell
+build\debug\reopener.exe restore
+```
+
 ## M6 — Shutdown and sign-in
 
 - Pending mark, logon-session identity, one-shot consumption.
@@ -227,14 +340,35 @@ being closed by Windows at shutdown, so every adapter is re-checked in M6.
 - Detection of Windows' restart-apps setting and Explorer's restore-folders setting.
 - Verbs: `restart`, `shutdown`, `signout`.
 
-**Check, in this order:**
+**Check, in this order.** None of these has been run. Each ends your session, so save your
+work first; Claude and everything else will close. Start with the dry run, which changes
+nothing:
 
-1. `reopener signout`, sign in: full restore. Sign-out is the cheap stand-in for a reboot.
+```powershell
+build\release\reopener.exe signout --dry-run
+```
+
+1. Sign-out is the cheap stand-in for a reboot. Run this, sign in, touch nothing:
+
+   ```powershell
+   build\release\reopener.exe signout
+   ```
+
+   Expected: a full restore. Afterwards this shows what happened:
+
+   ```powershell
+   Get-Content $env:LOCALAPPDATA\Reopener\last-restore.txt
+   ```
+
 2. `reopener restart`: full restore.
 3. `reopener shutdown`, power on: full restore through the Fast Startup path.
-4. `reopener restart` with an unsaved Notepad document, cancel at the blocking screen, later
-   restart from the Start menu: nothing restores.
+4. `reopener restart` with an unsaved Notepad document, cancel at the blocking screen:
+   `reopener status` must say nothing will be reopened. Later restart from the Start menu:
+   nothing restores.
 5. Sign out and in again after a successful restore: nothing restores.
+
+If a check goes wrong, `%LOCALAPPDATA%\Reopener\logs\reopener.log` has the detail, and
+`reopener restore` reopens the saved layout by hand.
 
 ## M7 — Tray and dialogs
 

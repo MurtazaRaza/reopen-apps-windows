@@ -25,12 +25,19 @@ AppRecord App(std::string exe, std::vector<std::string> args = {}, std::string c
     return app;
 }
 
+// Asks for an app none of whose windows is open.
+LaunchPlan Plan(const AppRecord& app, const Probe& probe) {
+    LaunchRequest request;
+    request.missing = {0};
+    return GenericAdapter().PlanLaunch(app, request, probe);
+}
+
 }  // namespace
 
 TEST_CASE("generic adapter replays the program, arguments and folder") {
     const AppRecord app = App("C:\\Tools\\Edit.exe", {"--new-window", "C:\\My Docs\\a.txt"},
                               "C:\\My Docs");
-    const LaunchPlan plan = GenericAdapter().PlanLaunch(app, ProbeWith({}));
+    const LaunchPlan plan = Plan(app, ProbeWith({}));
     REQUIRE(plan.steps.size() == 1);
     CHECK(plan.refusal.empty());
     CHECK(plan.steps[0].kind == LaunchStep::Kind::Process);
@@ -42,7 +49,7 @@ TEST_CASE("generic adapter replays the program, arguments and folder") {
 TEST_CASE("generic adapter starts an app whose arguments could not be read with none") {
     AppRecord app = App("C:\\Tools\\Edit.exe");
     app.launch.known = false;
-    const LaunchPlan plan = GenericAdapter().PlanLaunch(app, ProbeWith({}));
+    const LaunchPlan plan = Plan(app, ProbeWith({}));
     REQUIRE(plan.steps.size() == 1);
     CHECK(plan.steps[0].args.empty());
 }
@@ -50,17 +57,22 @@ TEST_CASE("generic adapter starts an app whose arguments could not be read with 
 TEST_CASE("generic adapter refuses what it must not start") {
     AppRecord elevated = App("C:\\Windows\\System32\\Taskmgr.exe", {"/4"});
     elevated.elevated = true;
-    CHECK(GenericAdapter().PlanLaunch(elevated, ProbeWith({})).steps.empty());
-    CHECK(!GenericAdapter().PlanLaunch(elevated, ProbeWith({})).refusal.empty());
+    CHECK(Plan(elevated, ProbeWith({})).steps.empty());
+    CHECK(!Plan(elevated, ProbeWith({})).refusal.empty());
 
-    for (const char* exe : {"C:\\Windows\\explorer.exe", "D:\\Unity\\Editor\\Unity.exe", ""}) {
-        const LaunchPlan plan = GenericAdapter().PlanLaunch(App(exe), ProbeWith({}));
-        CHECK(plan.steps.empty());
-        CHECK(!plan.refusal.empty());
-    }
+    const LaunchPlan unknown = Plan(App(""), ProbeWith({}));
+    CHECK(unknown.steps.empty());
+    CHECK(!unknown.refusal.empty());
+}
 
-    // Only the editor is held back, not the Hub.
-    CHECK(GenericAdapter().PlanLaunch(App("C:\\Unity Hub\\Unity Hub.exe"), ProbeWith({})).steps.size() == 1);
+TEST_CASE("generic adapter does not start an app that has a window open") {
+    LaunchRequest request;
+    request.missing = {1};
+    request.open = {0};
+    const LaunchPlan plan =
+        GenericAdapter().PlanLaunch(App("C:\\Tools\\Edit.exe"), request, ProbeWith({}));
+    CHECK(plan.steps.empty());
+    CHECK(plan.refusal.empty());  // not a refusal: the app is simply running
 }
 
 TEST_CASE("packaged apps are started by app ID") {
@@ -68,7 +80,7 @@ TEST_CASE("packaged apps are started by app ID") {
                            {"--flag"});
     claude.aumid = "Claude_abc!Claude";
     CHECK(IsPackagedApp(claude));
-    LaunchPlan plan = GenericAdapter().PlanLaunch(claude, ProbeWith({}));
+    LaunchPlan plan = Plan(claude, ProbeWith({}));
     REQUIRE(plan.steps.size() == 1);
     CHECK(plan.steps[0].kind == LaunchStep::Kind::PackagedApp);
     CHECK(plan.steps[0].aumid == "Claude_abc!Claude");
@@ -78,7 +90,7 @@ TEST_CASE("packaged apps are started by app ID") {
     AppRecord calc = App("C:\\Windows\\System32\\ApplicationFrameHost.exe", {"-Embedding"});
     calc.aumid = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
     CHECK(IsPackagedApp(calc));
-    plan = GenericAdapter().PlanLaunch(calc, ProbeWith({}));
+    plan = Plan(calc, ProbeWith({}));
     REQUIRE(plan.steps.size() == 1);
     CHECK(plan.steps[0].kind == LaunchStep::Kind::PackagedApp);
     CHECK(plan.steps[0].args.empty());
@@ -97,14 +109,14 @@ TEST_CASE("Docker Desktop is started through its entry point") {
     const std::string entry = "C:\\Docker\\Docker Desktop.exe";
     const AppRecord app = App(frontend, {"--reason=open-tray", "--name=dashboard"}, "C:\\Other");
 
-    LaunchPlan plan = GenericAdapter().PlanLaunch(app, ProbeWith({entry}));
+    LaunchPlan plan = Plan(app, ProbeWith({entry}));
     REQUIRE(plan.steps.size() == 1);
     CHECK(plan.steps[0].exe == entry);
     CHECK(plan.steps[0].args.empty());
     CHECK(plan.steps[0].cwd.empty());
 
     // Without the entry point there is nothing better than what was saved.
-    plan = GenericAdapter().PlanLaunch(app, ProbeWith({}));
+    plan = Plan(app, ProbeWith({}));
     REQUIRE(plan.steps.size() == 1);
     CHECK(plan.steps[0].exe == frontend);
 }
@@ -114,27 +126,48 @@ TEST_CASE("Squirrel apps are started through the launcher beside the version fol
     const std::string stub = "C:\\Apps\\Tree\\Tree.exe";
     const AppRecord app = App(versioned, {"--open", "repo"}, "C:\\Apps\\Tree\\app-3.4.31");
 
-    LaunchPlan plan = GenericAdapter().PlanLaunch(app, ProbeWith({stub}));
+    LaunchPlan plan = Plan(app, ProbeWith({stub}));
     REQUIRE(plan.steps.size() == 1);
     CHECK(plan.steps[0].exe == stub);
     CHECK(plan.steps[0].args == app.launch.args);
     CHECK(plan.steps[0].cwd.empty());  // the old version's folder must not be reused
 
     // A working folder elsewhere is kept.
-    plan = GenericAdapter().PlanLaunch(App(versioned, {}, "D:\\Work"), ProbeWith({stub}));
+    plan = Plan(App(versioned, {}, "D:\\Work"), ProbeWith({stub}));
     CHECK(plan.steps[0].cwd == "D:\\Work");
 
     // No launcher: start what was saved.
-    plan = GenericAdapter().PlanLaunch(app, ProbeWith({}));
+    plan = Plan(app, ProbeWith({}));
     CHECK(plan.steps[0].exe == versioned);
 
     // "app-" has to be followed by a version.
-    plan = GenericAdapter().PlanLaunch(App("C:\\Apps\\app-store\\Tree.exe"),
+    plan = Plan(App("C:\\Apps\\app-store\\Tree.exe"),
                                        ProbeWith({"C:\\Apps\\Tree.exe"}));
     CHECK(plan.steps[0].exe == "C:\\Apps\\app-store\\Tree.exe");
 }
 
-TEST_CASE("every app has an adapter") {
+TEST_CASE("every app has an adapter, the dedicated ones first") {
     CHECK(std::string(AdapterFor(App("C:\\Anything.exe")).Name()) == "generic");
     CHECK(std::string(AdapterFor(AppRecord{}).Name()) == "generic");
+    CHECK(std::string(AdapterFor(App("C:\\Windows\\explorer.exe")).Name()) == "explorer");
+    CHECK(std::string(AdapterFor(App("D:\\Unity\\6000.1\\Editor\\Unity.exe")).Name()) == "unity");
+    CHECK(std::string(AdapterFor(App("C:\\Program Files\\cursor\\Cursor.exe")).Name()) == "cursor");
+    CHECK(std::string(AdapterFor(App("C:\\Chrome\\Application\\chrome.exe")).Name()) == "chrome");
+    // The Hub is an ordinary app.
+    CHECK(std::string(AdapterFor(App("C:\\Unity Hub\\Unity Hub.exe")).Name()) == "generic");
+}
+
+TEST_CASE("path helpers") {
+    CHECK(FileNameOf("C:\\a\\b.exe") == "b.exe");
+    CHECK(FileNameOf("b.exe") == "b.exe");
+    CHECK(FolderOf("C:\\a\\b.exe") == "C:\\a");
+    CHECK(FolderOf("b.exe").empty());
+    CHECK(NormalizePath("E:/Projs/Thing/") == "e:\\projs\\thing");
+    CHECK(NormalizePath("C:\\") == "c:\\");
+
+    const std::vector<std::string> args = {"-useHub", "-projectpath", "E:\\P", "--dir=C:\\D"};
+    CHECK(ArgValue(args, "-projectPath") == "E:\\P");
+    CHECK(ArgValue(args, "--dir") == "C:\\D");
+    CHECK(ArgValue(args, "--missing").empty());
+    CHECK(ArgValue({"-projectPath"}, "-projectPath").empty());
 }

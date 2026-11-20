@@ -14,7 +14,8 @@ class GenericAdapter final : public AppAdapter {
 public:
     const char* Name() const override { return "generic"; }
     bool Claims(const AppRecord&) const override { return true; }
-    LaunchPlan PlanLaunch(const AppRecord& app, const Probe& probe) const override;
+    LaunchPlan PlanLaunch(const AppRecord& app, const LaunchRequest& request,
+                          const Probe& probe) const override;
 };
 
 }  // namespace reopener

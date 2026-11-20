@@ -37,16 +37,20 @@ bool SameId(const std::string& a, const std::string& b) {
     return ToLowerAscii(a) == ToLowerAscii(b);
 }
 
-// One app that is being started and waited for.
+// One group of commands that is being started and waited for. An app has one, or one per
+// window when its adapter opens windows singly.
 struct Job {
     size_t app = 0;      // index into the saved snapshot's apps
     size_t outcome = 0;  // index into RestoreReport::apps
-    LaunchPlan plan;
+    std::vector<LaunchStep> steps;
+    std::set<size_t> wanted;  // the saved windows it should bring back
     Timeouts timeouts;
     std::string desktopId;  // keyboard method: the desktop to be on when it starts
 
     std::set<std::uint32_t> pids;  // what we started
     bool waiting = false;
+    int arrived = 0;
+    bool timedOut = false;
     std::int64_t launchedAt = 0;
     std::int64_t lastArrivalAt = 0;
     // Per window handle: when it was first seen, and how many times it has been placed
@@ -70,11 +74,13 @@ private:
     void Say(const std::string& line) const {
         if (options_.progress) options_.progress(line);
     }
+    std::string JobName(const Job& job) const;
 
     void PlanJobs(const Snapshot& live);
     void StartJob(Job& job);
     void Watch(const std::vector<Job*>& active);
     void RunPerDesktop(const Snapshot& live, VirtualDesktopController& desktops);
+    void Summarise();
     void Annotate();
 
     const Snapshot& saved_;
@@ -85,50 +91,59 @@ private:
     WindowWatcher watcher_;
 };
 
+// What a job is called in progress lines: the app, or the one window it is opening.
+std::string Restore::JobName(const Job& job) const {
+    const AppRecord& app = saved_.apps[job.app];
+    const bool wholeApp = job.wanted.size() != 1 || app.windows.size() == 1;
+    if (wholeApp) return AppName(app);
+    return std::format("{} ({})", AppName(app), app.windows[*job.wanted.begin()].title);
+}
+
 void Restore::PlanJobs(const Snapshot& live) {
-    const std::vector<AppNeed> needs = DecideLaunches(
+    const std::vector<AppNeed> needs = FindNeeds(
         saved_, MatchWindows(saved_, live),
         [this](size_t a, size_t w) { return Included(a, w); });
     const Probe probe = SystemProbe();
 
     for (const AppNeed& need : needs) {
         const AppRecord& app = saved_.apps[need.app];
+        const AppAdapter& adapter = AdapterFor(app);
+        LaunchPlan plan = adapter.PlanLaunch(app, need.request, probe);
+
         AppOutcome outcome;
         outcome.app = need.app;
-        outcome.expected = need.missing;
+        outcome.skipped = plan.skipped;
+        outcome.notes = plan.notes;
+        for (const LaunchStep& step : plan.steps) outcome.commands.push_back(DescribeStep(step));
 
-        if (need.decision == LaunchDecision::AlreadyRunning) {
-            outcome.status = LaunchStatus::AlreadyRunning;
-            outcome.detail = "the app is already running with other windows open";
-            report_.apps.push_back(std::move(outcome));
-            continue;
-        }
-
-        const AppAdapter& adapter = AdapterFor(app);
-        LaunchPlan plan = adapter.PlanLaunch(app, probe);
-        for (const LaunchStep& step : plan.steps) {
-            if (!outcome.command.empty()) outcome.command += " ; ";
-            outcome.command += DescribeStep(step);
-        }
         const auto gone = std::find_if(plan.steps.begin(), plan.steps.end(), [&](const LaunchStep& s) {
             return s.kind == LaunchStep::Kind::Process && !probe.fileExists(s.exe);
         });
 
         if (plan.steps.empty()) {
-            outcome.status = LaunchStatus::Refused;
-            outcome.detail = plan.refusal.empty() ? "there is nothing to start" : plan.refusal;
+            const bool running = plan.refusal.empty() && !need.request.open.empty();
+            outcome.status = running ? LaunchStatus::AlreadyRunning : LaunchStatus::Refused;
+            outcome.detail = running ? "the app is already running with other windows open"
+                             : plan.refusal.empty() ? "there is nothing to start"
+                                                    : plan.refusal;
         } else if (gone != plan.steps.end()) {
             outcome.status = LaunchStatus::Failed;
             outcome.detail = "its program file is gone (" + gone->exe + ")";
         } else {
             outcome.status = options_.dryRun ? LaunchStatus::WouldLaunch : LaunchStatus::Launched;
-            Job job;
-            job.app = need.app;
-            job.outcome = report_.apps.size();
-            job.plan = std::move(plan);
-            job.timeouts = adapter.GetTimeouts(app);
-            if (options_.appearTimeoutMs > 0) job.timeouts.appearMs = options_.appearTimeoutMs;
-            jobs_.push_back(std::move(job));
+            for (LaunchGroup& group : GroupSteps(plan, need.request)) {
+                Job job;
+                job.app = need.app;
+                job.outcome = report_.apps.size();
+                job.steps = std::move(group.steps);
+                job.wanted.insert(group.windows.begin(), group.windows.end());
+                job.timeouts = adapter.GetTimeouts(app);
+                if (options_.appearTimeoutMs > 0) job.timeouts.appearMs = options_.appearTimeoutMs;
+                job.timeouts.appearMs = std::max(job.timeouts.appearMs, options_.minAppearTimeoutMs);
+                outcome.started.insert(job.wanted.begin(), job.wanted.end());
+                outcome.expected += static_cast<int>(job.wanted.size());
+                jobs_.push_back(std::move(job));
+            }
         }
         report_.apps.push_back(std::move(outcome));
     }
@@ -136,11 +151,11 @@ void Restore::PlanJobs(const Snapshot& live) {
 
 void Restore::StartJob(Job& job) {
     AppOutcome& outcome = report_.apps[job.outcome];
-    Say("Starting " + AppName(saved_.apps[job.app]));
-    for (const LaunchStep& step : job.plan.steps) {
+    Say("Starting " + JobName(job));
+    for (const LaunchStep& step : job.steps) {
         const LaunchResult result = Launch(step);
         if (!result.ok) {
-            outcome.status = LaunchStatus::Failed;
+            for (const size_t w : job.wanted) outcome.errors[w] = result.error;
             outcome.detail = result.error;
             return;
         }
@@ -180,12 +195,11 @@ void Restore::Watch(const std::vector<Job*>& active) {
         std::set<std::pair<size_t, size_t>> toPlace;
         for (Job* job : active) {
             if (!job->waiting) continue;
-            AppOutcome& outcome = report_.apps[job->outcome];
 
             int arrived = 0;
             bool allSettled = true;
             for (const WindowMatch& m : matches) {
-                if (m.savedApp != job->app || !Included(m.savedApp, m.savedWindow)) continue;
+                if (m.savedApp != job->app || !job->wanted.contains(m.savedWindow)) continue;
                 ++arrived;
                 const std::uint64_t hwnd = live.apps[m.liveApp].windows[m.liveWindow].hwnd;
                 const auto [seen, fresh] = job->firstSeen.try_emplace(hwnd, now);
@@ -199,18 +213,19 @@ void Restore::Watch(const std::vector<Job*>& active) {
                 }
                 if (passes < 2) allSettled = false;
             }
-            outcome.arrived = arrived;
+            job->arrived = arrived;
 
-            const WaitVerdict verdict =
-                JudgeWait(WaitState{outcome.expected, arrived, job->launchedAt, job->lastArrivalAt},
-                          job->timeouts, now);
+            const int expected = static_cast<int>(job->wanted.size());
+            const WaitVerdict verdict = JudgeWait(
+                WaitState{expected, arrived, job->launchedAt, job->lastArrivalAt}, job->timeouts,
+                now);
             if (verdict == WaitVerdict::TimedOut) {
                 job->waiting = false;
-                outcome.timedOut = true;
-                log::Warn("{}: gave up waiting, {} of {} window(s) appeared",
-                          AppName(saved_.apps[job->app]), arrived, outcome.expected);
-                Say(std::format("{}: gave up waiting ({} of {} window(s) appeared)",
-                                AppName(saved_.apps[job->app]), arrived, outcome.expected));
+                job->timedOut = true;
+                log::Warn("{}: gave up waiting, {} of {} window(s) appeared", JobName(*job),
+                          arrived, expected);
+                Say(std::format("{}: gave up waiting ({} of {} window(s) appeared)", JobName(*job),
+                                arrived, expected));
             } else if (verdict == WaitVerdict::Complete && allSettled) {
                 job->waiting = false;
             }
@@ -242,7 +257,7 @@ void Restore::RunPerDesktop(const Snapshot& live, VirtualDesktopController& desk
         int bestZ = 0;
         for (size_t w = 0; w < app.windows.size(); ++w) {
             const WindowRecord& window = app.windows[w];
-            if (!Included(jobs_[j].app, w) || window.desktop < 0 ||
+            if (!jobs_[j].wanted.contains(w) || window.desktop < 0 ||
                 window.desktop >= static_cast<int>(needed.size())) {
                 continue;
             }
@@ -321,7 +336,27 @@ void Restore::RunPerDesktop(const Snapshot& live, VirtualDesktopController& desk
     }
 }
 
-// Explains, on each window that is still not open, what became of its app.
+// Folds what each job saw into its app's outcome.
+void Restore::Summarise() {
+    std::map<size_t, int> startedJobs;
+    for (const Job& job : jobs_) {
+        AppOutcome& outcome = report_.apps[job.outcome];
+        outcome.arrived += job.arrived;
+        outcome.timedOut |= job.timedOut;
+        if (job.launchedAt != 0) ++startedJobs[job.outcome];
+    }
+    if (options_.dryRun) return;
+    // An app counts as started when at least one of its commands ran.
+    for (size_t i = 0; i < report_.apps.size(); ++i) {
+        AppOutcome& outcome = report_.apps[i];
+        if (outcome.status == LaunchStatus::Launched && startedJobs[i] == 0 &&
+            !outcome.errors.empty()) {
+            outcome.status = LaunchStatus::Failed;
+        }
+    }
+}
+
+// Explains, on each window, what the launch step did or did not do for it.
 void Restore::Annotate() {
     std::map<size_t, const AppOutcome*> byApp;
     for (const AppOutcome& outcome : report_.apps) byApp[outcome.app] = &outcome;
@@ -330,30 +365,43 @@ void Restore::Annotate() {
         const auto found = byApp.find(window.app);
         if (found == byApp.end()) continue;
         const AppOutcome& app = *found->second;
-        // The windows of an app this run started were put in place as they showed up, so the
-        // final pass finds them where they belong.
-        if (app.status == LaunchStatus::Launched &&
+        const bool started = app.started.contains(window.window);
+        const auto note = app.notes.find(window.window);
+        const auto skipped = app.skipped.find(window.window);
+        const auto error = app.errors.find(window.window);
+
+        // A window this run brought back was put in place as it showed up, so the final pass
+        // finds it where it belongs.
+        if (started && app.status == LaunchStatus::Launched &&
             (window.status == PlaceStatus::InPlace || window.status == PlaceStatus::Moved)) {
             window.status = PlaceStatus::Reopened;
+            if (note != app.notes.end()) window.detail = note->second;
             continue;
         }
         if (window.status != PlaceStatus::NotOpen) continue;
-        switch (app.status) {
-            case LaunchStatus::WouldLaunch:
-                window.status = PlaceStatus::WouldLaunch;
-                break;
-            case LaunchStatus::Launched:
-                window.status = PlaceStatus::Failed;
-                window.detail = "its app was started but this window did not appear";
-                break;
-            case LaunchStatus::Failed:
+
+        if (skipped != app.skipped.end()) {
+            window.detail = "not reopened: " + skipped->second;
+        } else if (error != app.errors.end()) {
+            window.status = PlaceStatus::Failed;
+            window.detail = "it could not be started: " + error->second;
+        } else if (!started) {
+            // Its app was planned but no command covers this window.
+            if (app.status == LaunchStatus::Failed) {
                 window.status = PlaceStatus::Failed;
                 window.detail = "its app could not be started: " + app.detail;
-                break;
-            case LaunchStatus::AlreadyRunning:
-            case LaunchStatus::Refused:
+            } else {
                 window.detail = "not reopened: " + app.detail;
-                break;
+            }
+        } else if (app.status == LaunchStatus::WouldLaunch) {
+            window.status = PlaceStatus::WouldLaunch;
+            if (note != app.notes.end()) window.detail = note->second;
+        } else if (app.status == LaunchStatus::Failed) {
+            window.status = PlaceStatus::Failed;
+            window.detail = "its app could not be started: " + app.detail;
+        } else {
+            window.status = PlaceStatus::Failed;
+            window.detail = "its app was started but this window did not appear";
         }
     }
 }
@@ -397,6 +445,7 @@ RestoreReport Restore::Run() {
     const std::string desktopError = report_.place.desktopError;
     report_.place = RestorePlaceOnly(saved_, place);
     if (report_.place.desktopError.empty()) report_.place.desktopError = desktopError;
+    Summarise();
     Annotate();
 
     log::Info("restore{}: {} app(s) started, {} already running, {} not started, {} failed to "

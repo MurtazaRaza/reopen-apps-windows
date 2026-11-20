@@ -56,6 +56,12 @@ struct WindowRecord {
     int z = 0;  // 0 is topmost
     bool foreground = false;
     std::uint64_t hwnd = 0;  // only meaningful in the session that captured it
+    // App user model ID set on this window. One Chrome process holds windows of several
+    // profiles, and this is what tells them apart.
+    std::string aumid;
+    // What the app's adapter recorded about this window (an Explorer window's folders, a
+    // Cursor window's folder).
+    nlohmann::ordered_json data = nlohmann::ordered_json::object();
 
     bool operator==(const WindowRecord&) const = default;
 };

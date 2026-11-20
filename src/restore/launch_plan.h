@@ -10,26 +10,32 @@
 
 namespace reopener {
 
-enum class LaunchDecision {
-    Launch,          // none of the app's windows is open
-    AlreadyRunning,  // some of its windows are open; starting it again would not bring the rest
-};
-
-// A saved app with at least one window that is not open.
+// A saved app with at least one wanted window that is not open.
 struct AppNeed {
-    size_t app = 0;   // index into the saved snapshot's apps
-    int missing = 0;  // wanted windows with no live counterpart
-    int open = 0;     // windows of this app that are open, wanted or not
-    LaunchDecision decision = LaunchDecision::Launch;
+    size_t app = 0;  // index into the saved snapshot's apps
+    // What its adapter is asked to bring back, and what it has to work around.
+    LaunchRequest request;
 };
 
-// Works out which saved apps have to be started. `matches` pairs saved windows with open
+// Finds the saved apps that have windows missing. `matches` pairs saved windows with open
 // ones; `included` says which saved windows the user asked for (app index, window index).
-std::vector<AppNeed> DecideLaunches(
-    const Snapshot& saved, const std::vector<WindowMatch>& matches,
-    const std::function<bool(size_t app, size_t window)>& included);
+// Whether and how each one is started is its adapter's decision.
+std::vector<AppNeed> FindNeeds(const Snapshot& saved, const std::vector<WindowMatch>& matches,
+                               const std::function<bool(size_t app, size_t window)>& included);
 
-// Progress of one launched app. Times are milliseconds on any steady clock.
+// A group of steps that is started together and waited for together.
+struct LaunchGroup {
+    std::vector<LaunchStep> steps;
+    std::vector<size_t> windows;  // the saved windows it should bring back, in order
+};
+
+// Splits an adapter's plan into the groups a restore waits for separately. A step that names
+// its windows is its own group, so that one slow or failed window does not hold up the
+// others and each can be started on its own virtual desktop. Steps that name none share one
+// group, which expects every missing window that is neither skipped nor named elsewhere.
+std::vector<LaunchGroup> GroupSteps(const LaunchPlan& plan, const LaunchRequest& request);
+
+// Progress of one launched group. Times are milliseconds on any steady clock.
 struct WaitState {
     int expected = 0;  // windows it should show
     int arrived = 0;   // windows that have shown up
@@ -39,8 +45,8 @@ struct WaitState {
 
 enum class WaitVerdict { Waiting, Complete, TimedOut };
 
-// Whether to keep waiting for an app's windows: until all are there, until the first one is
-// overdue, or until no further window has followed the last one for a while.
+// Whether to keep waiting for windows: until all are there, until the first one is overdue,
+// or until no further window has followed the last one for a while.
 WaitVerdict JudgeWait(const WaitState& state, const Timeouts& timeouts, std::int64_t now);
 
 }  // namespace reopener

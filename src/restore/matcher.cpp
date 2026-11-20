@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 
+#include "adapters/adapter.h"
 #include "core/geometry.h"
 #include "core/strutil.h"
 
@@ -175,6 +176,7 @@ std::vector<WindowMatch> MatchWindows(const Snapshot& saved, const Snapshot& liv
 
     for (size_t sa = 0; sa < saved.apps.size(); ++sa) {
         const AppRecord& savedApp = saved.apps[sa];
+        const AppAdapter& adapter = AdapterFor(savedApp);
         const auto adoptedIt = hints.adopted.find(sa);
         const std::set<std::uint32_t>* adopted =
             adoptedIt == hints.adopted.end() ? nullptr : &adoptedIt->second;
@@ -192,11 +194,23 @@ std::vector<WindowMatch> MatchWindows(const Snapshot& saved, const Snapshot& liv
 
             for (size_t sw = 0; sw < savedApp.windows.size(); ++sw) {
                 for (size_t lw = 0; lw < liveApp.windows.size(); ++lw) {
-                    const int score =
-                        ScoreWindow(savedApp.windows[sw], liveApp.windows[lw], context);
+                    const WindowRecord& savedWindow = savedApp.windows[sw];
+                    const WindowRecord& liveWindow = liveApp.windows[lw];
+                    const int score = ScoreWindow(savedWindow, liveWindow, context);
                     if (score < 0) continue;
+
+                    // The adapter knows what the window holds. It is not asked about a
+                    // window that is provably the same one: that window may have moved on
+                    // to another folder or project and is still the one that was saved.
+                    const bool sameWindow = context.sameProcess && savedWindow.hwnd != 0 &&
+                                            savedWindow.hwnd == liveWindow.hwnd;
+                    MatchOpinion opinion;
+                    if (!sameWindow) {
+                        opinion = adapter.Match(savedApp, savedWindow, liveApp, liveWindow);
+                    }
+                    if (opinion.veto) continue;
                     candidates.push_back(Candidate{
-                        WindowMatch{sa, sw, la, lw, score},
+                        WindowMatch{sa, sw, la, lw, score + opinion.bonus},
                         std::abs(savedApp.windows[sw].z - liveApp.windows[lw].z)});
                 }
             }

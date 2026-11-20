@@ -1,10 +1,12 @@
 #include "restore/launch_plan.h"
 
+#include <algorithm>
+#include <set>
+
 namespace reopener {
 
-std::vector<AppNeed> DecideLaunches(
-    const Snapshot& saved, const std::vector<WindowMatch>& matches,
-    const std::function<bool(size_t app, size_t window)>& included) {
+std::vector<AppNeed> FindNeeds(const Snapshot& saved, const std::vector<WindowMatch>& matches,
+                               const std::function<bool(size_t app, size_t window)>& included) {
     std::vector<std::vector<bool>> open(saved.apps.size());
     for (size_t a = 0; a < saved.apps.size(); ++a) open[a].resize(saved.apps[a].windows.size());
     for (const WindowMatch& m : matches) {
@@ -19,16 +21,46 @@ std::vector<AppNeed> DecideLaunches(
         need.app = a;
         for (size_t w = 0; w < open[a].size(); ++w) {
             if (open[a][w]) {
-                ++need.open;
+                need.request.open.push_back(w);
             } else if (included(a, w)) {
-                ++need.missing;
+                need.request.missing.push_back(w);
             }
         }
-        if (need.missing == 0) continue;
-        need.decision = need.open == 0 ? LaunchDecision::Launch : LaunchDecision::AlreadyRunning;
-        needs.push_back(need);
+        if (!need.request.missing.empty()) needs.push_back(std::move(need));
     }
     return needs;
+}
+
+std::vector<LaunchGroup> GroupSteps(const LaunchPlan& plan, const LaunchRequest& request) {
+    // Only windows that were asked for and not given up on can be expected.
+    std::set<size_t> expectable;
+    for (const size_t w : request.missing) {
+        if (!plan.skipped.contains(w)) expectable.insert(w);
+    }
+
+    std::vector<LaunchGroup> groups;
+    LaunchGroup shared;
+    std::set<size_t> named;
+    for (const LaunchStep& step : plan.steps) {
+        if (step.windows.empty()) {
+            shared.steps.push_back(step);
+            continue;
+        }
+        LaunchGroup group;
+        group.steps.push_back(step);
+        for (const size_t w : step.windows) {
+            if (expectable.contains(w) && named.insert(w).second) group.windows.push_back(w);
+        }
+        groups.push_back(std::move(group));
+    }
+
+    if (!shared.steps.empty()) {
+        for (const size_t w : expectable) {
+            if (!named.contains(w)) shared.windows.push_back(w);
+        }
+        groups.insert(groups.begin(), std::move(shared));
+    }
+    return groups;
 }
 
 WaitVerdict JudgeWait(const WaitState& state, const Timeouts& timeouts, std::int64_t now) {

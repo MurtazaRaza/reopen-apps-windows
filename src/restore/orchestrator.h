@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <functional>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -19,6 +21,8 @@ struct RestoreOptions {
     DesktopMethod desktopMethod = DesktopMethod::Auto;
     // How long to wait for a started app's first window. 0: the app's own default.
     int appearTimeoutMs = 0;
+    // Never wait less than this for a first window. Used at sign-in, when everything is slow.
+    int minAppearTimeoutMs = 0;
     // Set from another thread to stop: nothing more is started and nothing more is waited for.
     const std::atomic<bool>* cancel = nullptr;
     // Called with one line of text as things happen, for a caller that shows progress.
@@ -28,8 +32,8 @@ struct RestoreOptions {
 enum class LaunchStatus {
     Launched,        // started
     WouldLaunch,     // dry run: would be started
-    AlreadyRunning,  // some of its windows are open; the missing ones are not reopened
-    Refused,         // deliberately not started; detail says why
+    AlreadyRunning,  // some of its windows are open and it cannot reopen the others
+    Refused,         // deliberately not started; detail, or each window's reason, says why
     Failed,          // could not be started; detail says why
 };
 
@@ -37,11 +41,16 @@ enum class LaunchStatus {
 struct AppOutcome {
     size_t app = 0;  // index into the saved snapshot's apps
     LaunchStatus status = LaunchStatus::Launched;
-    std::string command;  // what was, or would be, started
+    std::vector<std::string> commands;  // what was, or would be, started
     std::string detail;
-    int expected = 0;       // windows that were missing
+    int expected = 0;       // windows the commands should bring back
     int arrived = 0;        // how many of those showed up
     bool timedOut = false;  // gave up waiting for the rest
+    // Per saved window (index into the app's windows):
+    std::set<size_t> started;               // a command was, or would be, run for it
+    std::map<size_t, std::string> skipped;  // deliberately not reopened, and why
+    std::map<size_t, std::string> notes;    // reopened with less than was saved
+    std::map<size_t, std::string> errors;   // its command could not be run
 };
 
 struct RestoreReport {

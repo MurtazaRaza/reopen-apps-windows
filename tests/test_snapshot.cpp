@@ -47,6 +47,9 @@ Snapshot MakeSample() {
     app.windows.push_back(maximized);
 
     WindowRecord snapped;
+    snapped.aumid = "Chrome.UserData.Profile2";
+    snapped.data["tabs"] = {"C:\\Users\\me\\Downloads", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"};
+    snapped.data["active"] = 1;
     snapped.title = "Console";
     snapped.cls = "UnityContainerWndClass";
     snapped.show = ShowState::Normal;

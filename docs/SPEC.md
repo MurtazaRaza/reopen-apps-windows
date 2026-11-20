@@ -54,6 +54,9 @@ Reopen 14 windows on 2 desktops when you sign back in?
                                    [ Restart ]  [ Cancel ]
 ```
 
+(The dialog and the tray arrive in M7. Until then the command line acts at once, and
+`--dry-run` shows what it would do.)
+
 On confirm the app captures the snapshot, marks it pending, and asks Windows to shut down the
 normal way. It never forces apps closed: an app with unsaved work blocks shutdown exactly as it
 does from the Start menu. If the shutdown is cancelled, the pending mark is cleared and a
@@ -80,6 +83,9 @@ they are.
 | `reopener restore --dry-run` | Print the restore plan and do nothing. |
 | `reopener restore --only <text>` | Restore only windows whose title or app name contains the text. |
 | `reopener restore --timeout <s>` | Seconds to wait for a started app's first window. |
+| `reopener restart`, `shutdown`, `signout` | Save, mark the layout for reopening, and ask Windows to go. `--dry-run` does none of it. |
+| `reopener status` | Whether a layout is waiting to be reopened, what runs at sign-in, and overlapping Windows settings. |
+| `reopener autostart on`, `off` | Start Reopener at every sign-in, or stop that. |
 
 `Ctrl+C` cancels a running `restore`: nothing more is started or waited for, and windows stay
 where they are.
@@ -109,7 +115,7 @@ Tray-only apps with no window are not captured. Most of them start themselves at
 | Title, window class | `GetWindowText`, `GetClassName` |
 | Executable path | `QueryFullProcessImageName` |
 | Command line, working directory | `NtQueryInformationProcess` and the process parameters block |
-| App user model ID (packaged apps) | `SHGetPropertyStoreForWindow` |
+| App user model ID (packaged apps; per window, which is how Chrome profiles are told apart) | `SHGetPropertyStoreForWindow` |
 | Show state and normal rectangle | `GetWindowPlacement` |
 | Actual rectangle when snapped | `GetWindowRect`, stored when it differs from the normal rectangle |
 | Monitor | stable display ID from `QueryDisplayConfig`, plus bounds, work area and DPI |
@@ -179,6 +185,8 @@ Shape, abbreviated:
           "foreground": false,
           "hwnd": 1706796
         }
+        // A window may also carry "aumid" (its own app user model ID) and "adapterData"
+        // (an Explorer window's folders, a Cursor window's folder); both are left out when empty.
       ]
     }
   ]
@@ -193,12 +201,14 @@ Shape, abbreviated:
    `restore` command skips this check).
 2. Map saved monitors onto the current ones (5.4).
 3. Make sure enough virtual desktops exist (5.5).
-4. Build a launch plan: one entry per app, produced by its adapter.
-5. For each entry, skip the launch if the app is already running (it auto-started, or Windows
-   restarted it); otherwise launch it. "Running" means at least one of its saved windows is
-   open: an app that sits in the tray with no window is started, which makes it show its
-   window, and an app with some windows open and others missing is not started again.
-   Launches run in parallel with a small stagger.
+4. Work out, per saved app, which of its windows are open and which are missing, and hand
+   both lists to its adapter, which answers with the commands to run, the windows each
+   command brings back, and the windows it cannot bring back with the reason.
+5. Run the commands, in parallel with a small stagger. What "already running" means is the
+   adapter's call. The generic rule: an app with at least one saved window open is not started
+   again (an app that sits in the tray with no window is started, which makes it show its
+   window). Explorer and Cursor open single missing windows in the running app; Chrome can
+   only restore when it is closed.
 6. Watch for new top-level windows. Match each to a saved window (5.2), move it to its
    desktop and apply its placement (5.3) at once, and apply it again after the settle period.
 7. When every window is matched or has timed out, rebuild Z-order from back to front, switch to
@@ -216,7 +226,10 @@ Among candidates, score against each unmatched saved window:
 1. same window class (required);
 2. exact title match;
 3. normalised title match (case, whitespace, trailing unsaved markers);
-4. adapter-specific key, for example the folder name inside a Cursor title;
+4. the adapter's say: a bonus when the window holds the same folder, project or profile, and
+   a veto when it holds another one (an Explorer window on another folder is not the saved
+   window). A window that is provably the same one, by handle within one sign-in, is not
+   put to the adapter;
 5. rectangle proximity, for apps that restore their own positions;
 6. creation order.
 
@@ -271,23 +284,29 @@ the others, except with the keyboard fallback, where apps are started one deskto
 
 ## 6. Adapters
 
-An adapter decides, per application, what extra state to capture, how to launch, and how to
-match windows. The interface:
+An adapter decides, per application, what extra state to capture, which open window is which
+saved one, and how to bring missing windows back. The interface, as built:
 
 ```cpp
-struct IAppAdapter {
-    virtual bool Claims(const ProcessInfo&) const = 0;
-    virtual void Capture(const ProcessInfo&, std::span<WindowInfo>, AppRecord& out) = 0;
-    virtual std::vector<LaunchStep> PlanLaunch(const AppRecord&) = 0;
-    virtual int  MatchBonus(const WindowRecord& saved, const WindowInfo& live) const { return 0; }
-    virtual Timeouts GetTimeouts() const { return {}; }
+class AppAdapter {
+    virtual const char* Name() const = 0;
+    virtual bool Claims(const AppRecord&) const = 0;
+    // Adds what the other hooks need and removes what must not be stored. Runs on every
+    // capture, including the ones a restore takes of the current state.
+    virtual void Capture(AppRecord&) const {}
+    // May veto a pairing or add to its score.
+    virtual MatchOpinion Match(const AppRecord& savedApp, const WindowRecord& saved,
+                               const AppRecord& liveApp, const WindowRecord& live) const;
+    // Given the missing and the open windows: commands, the windows each brings back,
+    // and the windows that cannot come back with the reason.
+    virtual LaunchPlan PlanLaunch(const AppRecord&, const LaunchRequest&, const Probe&) const = 0;
+    virtual Timeouts GetTimeouts(const AppRecord&) const;
 };
 ```
 
-As built in M4 the interface has only `Claims`, `PlanLaunch` and `GetTimeouts`, all taking the
-saved `AppRecord`. `Capture` and the match hook join it with the first dedicated adapter; the
-match hook must be able to reject a pairing, not only add a bonus (two Unity editors on
-different projects are the same program with the same window class).
+Everything an adapter needs from the machine at planning time (does this folder exist, what
+does this settings file say) goes through `Probe`, so the plans are unit-tested with made-up
+machines.
 
 ### 6.1 Generic (everything without a dedicated adapter)
 
@@ -312,49 +331,70 @@ Document restore is whatever the app does by itself when started that way.
 
 - **Capture:** enumerate `IShellWindows`; for each entry read the top-level window and the
   current folder as a parsing name, so virtual locations (This PC, Quick access) survive as well
-  as paths. Entries sharing a top-level window are tabs of one window; record them in order and
-  mark the active one.
-- **Restore:** open one window per saved window at its active tab's folder, match it through
-  `IShellWindows` registration, place it.
+  as paths. Entries sharing a top-level window are tabs of one window; they are recorded with
+  the active one marked (the tab whose own child window comes first).
+- **Matching:** by the active tab's folder. A window on another folder is never the saved one.
+- **Restore:** `explorer.exe <folder>` once per missing window, whether or not other Explorer
+  windows are open. A folder that no longer exists (a network or removable path) is not
+  opened, because Explorer would show its default folder instead; the summary names it.
 - **Tabs:** there is no documented way to open a folder as a tab in a given window. The known
   workaround is to send `Ctrl+T` to the window and navigate the new tab through its
   `IWebBrowser2`. This ships after the rest (see the plan); until then extra tabs are not
-  reopened and the summary says so.
-- If Explorer's own "restore previous folder windows" setting is on, the adapter launches nothing
-  and only places windows.
+  reopened and the summary says how many were lost.
+- If Explorer's own "restore previous folder windows" setting is on, the adapter should launch
+  nothing at sign-in and only place windows. Not built yet (M6); the setting is off on this PC.
 
 ### 6.3 Chrome
 
 Tabs cannot be read from outside Chrome without an extension, so this adapter leans on Chrome's
 own session restore.
 
-- **Capture:** window titles and rectangles; the profiles in use, from Chrome's `Local State`.
-- **Restore:** launch Chrome per profile with `--restore-last-session`, which reopens the
-  previous windows and tabs regardless of the "on startup" setting. Chrome restores its own
-  window bounds and virtual desktops; the adapter then matches windows by active-tab title and
-  rectangle proximity and corrects any that are off.
-- **Limits:** incognito windows never come back. Tabs come back as Chrome saved them at
-  shutdown, which is the state at shutdown, not at capture (normally identical).
+- **Capture:** window titles and rectangles, and per window the profile it belongs to, from
+  the window's app user model ID (`Chrome.UserData.Profile1`). Of Chrome's own arguments only
+  `--user-data-dir` is kept.
+- **Matching:** windows of different profiles are never paired; within a profile, by title and
+  rectangle.
+- **Restore:** Chrome restores a session only when it starts, so:
+  - Chrome closed, one profile's windows wanted: start it with that profile named and
+    `--restore-last-session`;
+  - Chrome closed, several profiles: one start with `--restore-last-session` and no profile
+    named, which brings back every profile that was open. This needs Chrome's profile picker
+    not to show at start-up; when it does, only the profile with the most windows is started
+    and the summary says how to get the rest ("Show on startup" in the picker);
+  - Chrome running: nothing is started. A profile opened in a running Chrome gets a New Tab
+    window, not its session.
+  Chrome restores its own window bounds; the adapter then corrects any that are off.
+- **Limits:** incognito windows and windows of installed web apps never come back. Tabs come
+  back as Chrome saved them at shutdown, which is the state at shutdown, not at capture
+  (normally identical). A Chrome left running in the background with no window has not been
+  tried.
 
 ### 6.4 Cursor
 
 Cursor is a VS Code fork and, by default, reopens all its windows with their folders and editor
 tabs when started with no arguments.
 
-- **Capture:** window titles and rectangles.
-- **Restore:** read the window list Cursor wrote at shutdown
-  (`%APPDATA%\Cursor\User\globalStorage\storage.json`). Launch Cursor once with no arguments and
-  wait for that many windows. If Cursor's `window.restoreWindows` setting is not `all`, launch
-  each saved folder explicitly with `--new-window <folder>` instead.
-- **Matching:** the folder or workspace name inside the title.
+- **Capture:** window titles and rectangles, and per window its folder: Cursor's own window
+  list (`%APPDATA%\Cursor\User\globalStorage\storage.json`, which it rewrites whenever a
+  window loses focus) is read, and each window gets the entry whose folder name its title
+  carries. Two open folders with the same name cannot be told apart and stay unassigned.
+  Cursor's own arguments are not kept.
+- **Matching:** by folder. A window on another folder is never the saved one.
+- **Restore:** when every Cursor window is missing and wanted, and `window.restoreWindows` is
+  `all` or `preserve` (the default), start Cursor once with no arguments and wait for the
+  windows. Otherwise open each missing folder with `--new-window <folder>` (or
+  `--folder-uri` for a remote folder), which also works in a running Cursor. A window whose
+  folder is unknown or gone is reported.
 
 ### 6.5 Unity and Unity Hub
 
 - **Capture:** for each `Unity.exe`, the editor executable (which pins the editor version) and
-  the `-projectPath` argument. Everything else on the command line is dropped: Hub-launched
-  editors carry session and access-token arguments that must not be stored or replayed.
+  the `-projectPath` argument, or the working folder when it is a Unity project. Everything
+  else on the command line is dropped at capture: Hub-launched editors carry session and
+  licensing arguments that must not be stored or replayed.
+- **Matching:** by project path. An editor on another project is never the saved one.
 - **Restore:** launch each editor directly with `-projectPath "<path>"`. Unity restores its own
-  scene and editor layout. The main window is matched by class and project name in the title.
+  scene and editor layout. A project whose folder is gone is reported and not started.
 - **Timeout:** 10 minutes, since a project import can take that long. Startup dialogs (safe
   mode, version upgrade) are left for the user.
 - **Unity Hub:** generic relaunch and placement. If the Hub was only in the tray at capture, it
@@ -365,16 +405,28 @@ tabs when started with no arguments.
 - **Shutdown:** enable `SeShutdownPrivilege`, then `ExitWindowsEx` with the planned-shutdown
   reason and no force flag. "Shut down" uses the hybrid flag so Fast Startup behaves as it does
   from the Start menu.
-- **Cancel detection:** the tray process receives `WM_ENDSESSION` with `FALSE` when a shutdown
-  is abandoned, and clears the pending mark. As a second guard, restore refuses a snapshot whose
-  logon session is the current one.
+- **Running at sign-in:** `restart`, `shutdown` and `signout` set a one-time entry under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce`, which Windows runs at the next
+  sign-in and removes. The standing entry under `...\Run` (`reopener autostart on`, and later
+  the tray menu) is for the tray; when it is on, no one-time entry is added. Both run
+  `reopenerw.exe --autostart`, a build of the same program with no console, which hands over
+  to a second copy of itself and returns at once.
+- **One shot:** at sign-in the snapshot is reopened only if it is marked pending and was saved
+  in another sign-in (the sign-in's ID and time together). The mark is cleared before anything
+  is started.
+- **Cancel detection:** the process that asked Windows to shut down owns a hidden top-level
+  window. Windows asks every window whether the session may end and then tells it the
+  verdict; on "not ending" the mark and the one-time entry are cleared. As a second guard,
+  restore refuses a snapshot whose sign-in is the current one. Until the tray exists (M7) that
+  process is the command itself, so a cancel after it has been killed goes unnoticed.
 - **Fast Startup:** a hybrid shutdown still ends the user session, so apps close and the next
   sign-in is a new logon session. Boot time is not used for anything, because it does not reset.
-- **Autostart:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with `--autostart`.
-  Toggled from the tray menu. If the startup delay Windows applies to Run entries proves
-  annoying, switch to a logon-triggered scheduled task.
-- **Windows' own restart-apps feature:** if it is on, some apps will already be running when
-  restore begins. Step 5 of the sequence handles that; the app also warns once that the two
+- **At sign-in:** wait for the taskbar, then a few seconds for apps that start themselves,
+  and allow each app at least two minutes for its first window. The outcome is written to
+  `last-restore.txt` in the data folder.
+- **Windows' own restart-apps feature, and Explorer's "restore previous folder windows":** if
+  either is on, some windows will already be open when restore begins. Reopener waits longer
+  before looking, then treats them as already running; `reopener status` says that the
   features overlap.
 
 ## 8. Architecture
@@ -387,7 +439,8 @@ src/
   restore/    launch planner, launcher, window watcher, matcher, placer, orchestrator
   adapters/   generic, explorer, chrome, cursor, unity
   shell/      CLI verbs, tray icon, confirm dialog, notifications, autostart, power
-  main.cpp
+  main.cpp    reopener.exe, the command line
+  mainw.cpp   reopenerw.exe, the same without a console: what runs at sign-in
 tests/        unit tests for pure logic
 third_party/  nlohmann/json, doctest (single headers, vendored)
 ```
@@ -396,7 +449,8 @@ third_party/  nlohmann/json, doctest (single headers, vendored)
   take a second mutex so two captures or restores never overlap.
 - Manifest: `asInvoker`, per-monitor-v2 DPI aware, common controls v6.
 - Static CRT, no installer. Copy the exe anywhere and run it.
-- Files under `%LOCALAPPDATA%\Reopener\`: `snapshot.json`, `config.json`, `logs\` (rotating).
+- Files under `%LOCALAPPDATA%\Reopener\`: `snapshot.json`, `last-restore.txt`, `config.json`,
+  `logs\` (rotating).
 - `config.json` holds the hotkey, autostart flag, per-app rules (exclude, timeout, settle
   period, custom launch command) and the argument denylist.
 
@@ -448,8 +502,9 @@ for the risky ones.
 | # | Assumption | If wrong |
 |---|---|---|
 | 1 | **Confirmed 2026-11-19 (M3).** The internal virtual-desktop interfaces for build 26200 can be taken from maintained open-source references and work here. | Use the keyboard fallback (5.5). |
-| 2 | `chrome.exe --restore-last-session` restores all windows per profile after a clean shutdown, including when a background Chrome process is already running. | Require Chrome's "continue where you left off" setting, or ship a small companion extension. |
-| 3 | Cursor's `storage.json` has the VS Code `windowsState` shape. | Parse folders from titles and recent-workspaces data instead. |
-| 4 | A Hub-launched Unity editor relaunched directly with only `-projectPath` opens licensed and normally. | Launch through the Hub's command line. |
+| 2 | **Partly confirmed 2026-11-19 (M5),** in a throwaway data folder: after an end-of-session exit, one start with `--restore-last-session` restores every window of every open profile, provided the profile picker does not show at start-up. **Found false** for a Chrome that is already running: a profile opened in it gets a New Tab window. Not tried: your real profiles, and a background Chrome with no window. | End the background process first, require Chrome's "continue where you left off" setting, or ship a small companion extension. |
+| 3 | **Confirmed 2026-11-19 (M5).** Cursor's `storage.json` has the VS Code `windowsState` shape, and is rewritten whenever a window loses focus. | Parse folders from titles and recent-workspaces data instead. |
+| 4 | A Hub-launched Unity editor relaunched directly with only `-projectPath` opens licensed and normally. Still untested: M5 used a stand-in program, not a real editor. | Launch through the Hub's command line. |
 | 5 | The `Ctrl+T` plus navigate trick works for Explorer tabs on this build. | Reopen extra tabs as separate windows, or not at all (configurable). |
-| 6 | Run-key autostart begins soon enough after sign-in to feel immediate. | Use a logon-triggered scheduled task. |
+| 6 | The sign-in entry (`RunOnce`, or `Run` with autostart on) begins soon enough after sign-in to feel immediate. Untested until M6's checks are run. | Use a logon-triggered scheduled task. |
+| 7 | Windows tells a hidden window of a console program that a shutdown was cancelled (`WM_ENDSESSION` with `FALSE`). Checked only with the message sent by hand. | Detect the cancel from the tray process (M7) alone. |
