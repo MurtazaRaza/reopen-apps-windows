@@ -285,7 +285,12 @@ Windows pinned to all desktops are not handled in v1.
 
 Each app has a window-appearance timeout: 30 s by default, 10 minutes for Unity. Once an app's
 first window is there, the wait for its remaining windows ends 8 s after the latest one
-arrived. A timed-out window is reported in the summary and logged. One slow app never holds up
+arrived. A timed-out window is reported in the summary and logged. Some apps replace the
+first window they show (a start-up window, a session being restored): when a window that was
+taken for a saved one is gone by the end, its app is watched again for its replacement, 30 s
+(60 s at sign-in). Every window taken is logged with its title, class and handle, and for a
+window that did not come back the log lists what its program has open and why each of those
+was not taken. One slow app never holds up
 the others, except with the keyboard fallback, where apps are started one desktop at a time.
 
 ## 6. Adapters
@@ -468,6 +473,12 @@ third_party/  nlohmann/json, doctest (single headers, vendored)
 - Static CRT, no installer. Copy the exe anywhere and run it.
 - Files under `%LOCALAPPDATA%\Reopener\`: `snapshot.json`, `last-restore.txt`, `config.json`,
   `logs\` (rotating).
+- A process started from a packaged (MSIX) app, such as a terminal inside the Claude app, can
+  have its AppData writes redirected to that package's private copy, even without the
+  package's identity. Commands check for this (a parent with a package identity, then a marker
+  file written to see where it lands). `restart`, `shutdown` and `signout` then hand the
+  request to the tray, which runs outside, or refuse; `save`, `list`, `restore` and
+  `autostart` warn; `status` says so.
 - `config.json` holds the hotkey and the dialog it opens, per-app rules (exclude, timeout,
   settle period, custom launch command) and more switch names for the argument denylist. It
   allows comments; a problem in it is logged and shown once by the tray, and the rest is

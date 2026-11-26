@@ -41,6 +41,12 @@ While a restore runs, the icon fills as a ring; a notification sums up the resul
 clicking it shows the details. If a shutdown is cancelled, the icon says that nothing will be
 reopened.
 
+Start the tray from Explorer, the Start menu or **Start with Windows**, not from a terminal
+inside another app such as Claude's: Windows can give such a terminal, and anything started
+from it, a private copy of Reopener's data folder that the sign-in restore never reads.
+`reopener status` says when that is the case, and `reopener restart` from there hands the
+request to the running tray.
+
 `reopenerw.exe restart` (or `shutdown`, `signout`) opens the same dialog, for a shortcut on
 Start or the taskbar. With the tray running it is handed to the tray; without, a tray icon
 appears for that one job.
@@ -127,7 +133,7 @@ add desktops but cannot move a window that is already open. `--desktop-method ke
 
 ## Test
 
-`.\build.ps1 -Test` runs the unit tests. Ten end-to-end checks open throwaway windows, close
+`.\build.ps1 -Test` runs the unit tests. Eleven end-to-end checks open throwaway windows, close
 or scramble them and restore them. None touches a window of yours, and each checks that.
 Some need the screen unlocked: they send key presses or set focus.
 
@@ -136,6 +142,7 @@ Some need the screen unlocked: they send key presses or set focus.
 | `tests\smoke\place-only.ps1` | plain test windows |
 | `tests\smoke\desktops.ps1` | plain test windows; adds and removes a virtual desktop |
 | `tests\smoke\relaunch.ps1` | plain test windows |
+| `tests\smoke\late.ps1` | plain test windows, one slow and one that replaces its first window |
 | `tests\smoke\explorer.ps1` | real Explorer windows on folders under `%TEMP%` |
 | `tests\smoke\explorer-tabs.ps1` | one real Explorer window with three tabs on folders under `%TEMP%` |
 | `tests\smoke\unity.ps1` | a stand-in program named `Unity.exe`, not Unity |

@@ -329,11 +329,38 @@ int CommandRestore(const Options& options) {
     return RestoreFailed(full, options.dryRun) ? kExitFailure : kExitOk;
 }
 
+// A command run inside a packaged app works on that app's private copy of the data folder.
+void WarnIfRedirected(const Options& options) {
+    const std::string package = RedirectingPackage();
+    if (package.empty() || options.file) return;
+    PrintError("note: this terminal runs inside a packaged app ({}), so Windows gives Reopener "
+               "a private copy of its data folder here. What this command reads and saves is not "
+               "what the tray and the sign-in restore use. Run it from a terminal outside the app.",
+               package);
+}
+
 // restart, shutdown, signout: save the layout, mark it for reopening, and ask Windows to go.
 int CommandExit(const Options& options, PowerAction action) {
     if (options.file) {
         PrintError("--file cannot be used here: the sign-in after this reads the default snapshot");
         return kExitUsage;
+    }
+    // Saved from inside a packaged app, the layout and the sign-in entry would land in that
+    // app's private copies, and nothing would reopen. The tray runs outside, so it does this.
+    if (const std::string package = RedirectingPackage(); !package.empty() && !options.dryRun) {
+        if (SendTrayRequest(static_cast<TrayRequest>(static_cast<unsigned>(action) + 1))) {
+            Print("This terminal runs inside a packaged app ({}), where Reopener's files would go "
+                  "to a private copy. Handed to the tray instead: its dialog asks before anything "
+                  "happens.\n",
+                  package);
+            return kExitOk;
+        }
+        PrintError("this terminal runs inside a packaged app ({}), where Reopener's files and "
+                   "sign-in entry would go to a private copy, so nothing would reopen. Start the "
+                   "tray (reopenerw.exe) from Explorer or the Start menu and use its menu, or run "
+                   "this from a terminal outside the app.",
+                   package);
+        return kExitFailure;
     }
 
     // What would come back, as the restore at the next sign-in would see it.
@@ -451,6 +478,13 @@ int CommandStatus(const Options&) {
                                    : armed   ? "once, at the next sign-in"
                                              : "no");
     Print("Tray icon:       {}\n", FindTray() ? "running" : "not running");
+    Print("Data folder:     {}\n", ToUtf8(DataDir().wstring()));
+    if (const std::string package = RedirectingPackage(); !package.empty()) {
+        Print("                 (seen through a private copy: this terminal runs inside the "
+              "packaged app {}. The tray and the sign-in restore see the real folder, so the "
+              "lines above may not match what they see.)\n",
+              package);
+    }
     if (CurrentExitMode() != ExitMode::Real) {
         Print("Test mode:       restart, shutdown and signout are simulated "
               "(REOPENER_SIMULATE_EXIT is set)\n");
@@ -607,6 +641,11 @@ int RunCli(const std::vector<std::wstring>& args) {
     if (FAILED(com)) {
         PrintError("could not initialise COM (0x{:08x})", static_cast<unsigned>(com));
         return kExitFailure;
+    }
+
+    const std::wstring& verb = options->verb;
+    if (verb == L"save" || verb == L"list" || verb == L"restore" || verb == L"autostart") {
+        WarnIfRedirected(*options);
     }
 
     int exitCode = kExitUsage;

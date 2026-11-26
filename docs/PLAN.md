@@ -17,7 +17,7 @@ Each milestone ends with a check that can be run by hand on this PC.
 | M5 Dedicated adapters | Done 2026-11-19, each checked as far as it can be without closing your own apps. Explorer: real windows closed and reopened (`tests\smoke\explorer.ps1`). Cursor: two extra windows in the running Cursor, one closed and reopened (`cursor.ps1`). Chrome: a second Chrome in a throwaway data folder with two profiles, ended the way Windows ends it and restored (`chrome.ps1`). Unity: a stand-in program named `Unity.exe` (`unity.ps1`). Not verified: a real Unity editor started with only `-projectPath`; Cursor and your real Chrome started from fully closed; an Explorer window with several tabs; Chrome with a background process and no window. All of these need your apps closed and are re-checked in M6. |
 | M6 Shutdown and sign-in | Built 2026-11-20; **the five checks below have not been run**, because each one signs you out or restarts the PC. What ran instead is `tests\smoke\signin.ps1`, with Windows not asked to do anything: the layout is saved and marked, a one-time sign-in entry is set, a cancelled shutdown clears both, a confirmed one keeps both, the next sign-in (faked by editing the snapshot) reopens the closed windows once, and a second sign-in reopens nothing. Not verified: Windows really ending the session on `reopener restart`, `shutdown` and `signout`; Windows really running the sign-in entry; the cancel message arriving from the real "apps are preventing shutdown" screen; and every adapter after a real shutdown. |
 | M7 Tray and dialogs | Built 2026-11-20; **the acceptance test below has not been run**, since it restarts the PC. What ran instead is `tests\smoke\tray.ps1`, against a test tray of its own: Save layout now and Restore saved layout from the menu (2 windows back, 0 px off), the dialog's Restart (saved, marked, one-time entry set) and Cancel (nothing saved), a cancel from Windows clearing the mark whether the tray or `reopener restart` asked, Cancel restore (stopped in under a second), a second start handing over, and Exit. `signin.ps1` now goes through the tray. The hotkey press was checked too, once the screen was unlocked. Not verified: how the dialog, icon and notifications look; the tray icon at sign-in, before the taskbar exists. |
-| M8 Hardening | In progress. Done 2026-11-20: Explorer tabs, behind `"explorerTabs": true` (`tests\smoke\explorer-tabs.ps1`: three tabs back in the planned order, the right one showing, 0 px off). Left, and all needing you: the multi-monitor pass with an external display, per-app overrides found in use (the settings file now takes them), and a week of daily use. |
+| M8 Hardening | In progress. Done 2026-11-20: Explorer tabs, behind `"explorerTabs": true` (`tests\smoke\explorer-tabs.ps1`: three tabs back in the planned order, the right one showing, 0 px off). 2026-11-26, from the first real restart from the tray: Claude, both Cursor windows and Unity came back, but Word and Chrome were reported as not reopened although they opened; now a window replaced after it was placed is waited for (`tests\smoke\late.ps1`), and the log says which window was taken for which. Also: commands in a packaged app's terminal no longer save where the sign-in cannot see. Left, and all needing you: the multi-monitor pass with an external display, per-app overrides found in use (the settings file now takes them), and a week of daily use. |
 
 ### Findings from M7 that later milestones must use
 
@@ -53,6 +53,19 @@ Each milestone ends with a check that can be run by hand on this PC.
   first shows up and before it is placed, on the current desktop.
 - **Unit tests now run with a data folder of their own,** so a `config.json` of yours cannot
   change their outcome.
+- **The first real restart (2026-11-26, from the tray) worked,** with one wrong report. Word
+  and Chrome showed a window within 4 s that was placed twice, then by the final look 90 s
+  later (Unity's editor took 85 s) those windows were gone and were reported as not reopened,
+  though the apps did open. The old log could not say more; it now names each window taken.
+  The likely cause, a first window the app replaces, is now handled: the app is watched again.
+  Not yet seen working at a real sign-in.
+- **The display changed across that restart,** from 2880x1800 at 200% to 2560x1600 at 150%,
+  so every window was scaled to fit ("resized to fit this display" in the report), correctly.
+- **The Claude app's terminal sees a private copy of `%LOCALAPPDATA%\Reopener`**, although the
+  shell itself has no package identity. Anything run from it (these smoke tests included,
+  which is harmless since they use their own folders) reads and writes that copy, and a
+  `reopener restart` from there would have saved where the sign-in never looks. The tray,
+  started from Explorer, the Start menu or the sign-in entry, uses the real folder.
 
 ### Findings from M6 that later milestones must use
 
