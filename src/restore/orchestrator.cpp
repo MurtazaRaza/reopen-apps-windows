@@ -9,6 +9,9 @@
 
 #include "adapters/adapter.h"
 #include "capture/capture.h"
+#include "capture/process_info.h"
+#include "capture/window_enum.h"
+#include "capture/window_filter.h"
 #include "core/log.h"
 #include "core/strutil.h"
 #include "restore/desktop_plan.h"
@@ -24,6 +27,7 @@ namespace {
 
 constexpr DWORD kPollMs = 500;     // rescan at least this often while waiting for windows
 constexpr DWORD kStaggerMs = 250;  // between two launches, so they do not all hit the disk at once
+constexpr int kLateWaitMs = 30000; // for a window that showed up and was gone by the end
 
 std::string AppName(const AppRecord& app) {
     const size_t slash = app.exe.find_last_of("\\/");
@@ -81,6 +85,8 @@ private:
     void StartJob(Job& job);
     void Watch(const std::vector<Job*>& active);
     void RunPerDesktop(const Snapshot& live, VirtualDesktopController& desktops);
+    bool WaitForLostWindows();
+    void LogMissing() const;
     void Summarise();
     void Annotate();
 
@@ -88,6 +94,7 @@ private:
     const RestoreOptions& options_;
     const std::shared_ptr<const Config> config_;
     std::pair<int, int> lastCounts_{-1, -1};
+    std::set<std::uint64_t> announced_;  // windows already handed to their adapter's Arrived
     RestoreReport report_;
     std::vector<Job> jobs_;
     MatchHints hints_;
@@ -227,7 +234,12 @@ void Restore::Watch(const std::vector<Job*>& active) {
                 if (fresh) {
                     job->lastArrivalAt = now;
                     const AppRecord& app = saved_.apps[m.savedApp];
-                    AdapterFor(app).Arrived(app, app.windows[m.savedWindow], hwnd);
+                    const WindowRecord& window = live.apps[m.liveApp].windows[m.liveWindow];
+                    log::Info("{}: window '{}' ({}, {:#x}) taken for '{}'", JobName(*job),
+                              window.title, window.cls, hwnd, app.windows[m.savedWindow].title);
+                    if (announced_.insert(hwnd).second) {
+                        AdapterFor(app).Arrived(app, app.windows[m.savedWindow], hwnd);
+                    }
                 }
 
                 int& passes = job->passes[hwnd];
@@ -362,6 +374,65 @@ void Restore::RunPerDesktop(const Snapshot& live, VirtualDesktopController& desk
     }
 }
 
+// Some apps show a first window and replace it (a start-up window, a session being restored).
+// When a window this restore took for a saved one is gone by the end, its job is watched
+// again for a while, so that the replacement is placed too. True when anything was waited for.
+bool Restore::WaitForLostWindows() {
+    std::vector<Job*> again;
+    const auto now = static_cast<std::int64_t>(GetTickCount64());
+    const int wait = options_.lateWaitMs > 0 ? options_.lateWaitMs : kLateWaitMs;
+    for (Job& job : jobs_) {
+        if (job.launchedAt == 0 || job.firstSeen.empty()) continue;  // nothing ever showed up
+        const bool lost = std::any_of(
+            report_.place.outcomes.begin(), report_.place.outcomes.end(), [&job](const PlaceOutcome& o) {
+                return o.app == job.app && job.wanted.contains(o.window) &&
+                       o.status == PlaceStatus::NotOpen;
+            });
+        if (!lost) continue;
+        job.waiting = true;
+        job.timedOut = false;
+        job.firstSeen.clear();
+        job.passes.clear();
+        job.launchedAt = now;
+        job.lastArrivalAt = now;
+        job.timeouts.appearMs = wait;
+        job.timeouts.quietMs = wait;
+        again.push_back(&job);
+        log::Warn("{}: a window it showed is gone; waiting up to {} s for the one that replaces it",
+                  JobName(job), wait / 1000);
+    }
+    if (again.empty()) return false;
+    Say(std::format("Waiting up to {} s for {} app(s) whose first window closed again", wait / 1000,
+                    again.size()));
+    Watch(again);
+    return true;
+}
+
+// For the log: what the programs of windows that did not come back have open now, and why
+// each of those was not taken.
+void Restore::LogMissing() const {
+    std::set<std::string> exes;
+    for (const PlaceOutcome& o : report_.place.outcomes) {
+        if (o.status != PlaceStatus::NotOpen && o.status != PlaceStatus::Failed) continue;
+        const AppRecord& app = saved_.apps[o.app];
+        log::Warn("not back: {} '{}' ({}) {}", AppName(app), app.windows[o.window].title,
+                  app.windows[o.window].cls, o.detail);
+        if (!app.exe.empty()) exes.insert(ToLowerAscii(app.exe));
+    }
+    if (exes.empty()) return;
+
+    VirtualDesktopReader desktops;
+    std::map<DWORD, std::string> exeOf;
+    for (const LiveWindow& w : EnumerateTopLevelWindows(desktops)) {
+        if (!w.facts.visible) continue;
+        auto it = exeOf.find(w.pid);
+        if (it == exeOf.end()) it = exeOf.emplace(w.pid, ToLowerAscii(ToUtf8(QueryProcess(w.pid).exePath))).first;
+        if (!exes.contains(it->second)) continue;
+        log::Warn("  its program has: '{}' ({}, {:#x}): {}", ToUtf8(w.facts.title), ToUtf8(w.facts.cls),
+                  reinterpret_cast<std::uintptr_t>(w.hwnd), RejectName(w.reject));
+    }
+}
+
 // Folds what each job saw into its app's outcome.
 void Restore::Summarise() {
     std::map<size_t, int> startedJobs;
@@ -475,9 +546,19 @@ RestoreReport Restore::Run() {
     place.hints = hints_;
     const std::string desktopError = report_.place.desktopError;
     report_.place = RestorePlaceOnly(saved_, place);
+    if (!options_.dryRun && !Cancelled() && WaitForLostWindows() && !Cancelled()) {
+        place.hints = hints_;
+        report_.place = RestorePlaceOnly(saved_, place);
+    }
+    if (Cancelled()) {
+        report_.cancelled = true;
+        log::Warn("restore cancelled");
+        return std::move(report_);
+    }
     if (report_.place.desktopError.empty()) report_.place.desktopError = desktopError;
     Summarise();
     Annotate();
+    if (!options_.dryRun) LogMissing();
 
     log::Info("restore{}: {} app(s) started, {} already running, {} not started, {} failed to "
               "start",

@@ -23,6 +23,9 @@ struct RestoreOptions {
     int appearTimeoutMs = 0;
     // Never wait less than this for a first window. Used at sign-in, when everything is slow.
     int minAppearTimeoutMs = 0;
+    // A window an app showed and then closed again (a first window it replaced) is waited for
+    // this much longer at the end. 0: the default, 30 s.
+    int lateWaitMs = 0;
     // Set from another thread to stop: nothing more is started and nothing more is waited for.
     const std::atomic<bool>* cancel = nullptr;
     // Called with one line of text as things happen, for a caller that shows progress.

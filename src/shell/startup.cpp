@@ -25,6 +25,7 @@ constexpr DWORD kShellWaitMs = 60000;        // for the taskbar to exist after s
 constexpr DWORD kGraceMs = 3000;             // for apps that start themselves to show up
 constexpr DWORD kGraceOverlapMs = 12000;     // longer when Windows reopens apps as well
 constexpr int kSignInAppearMs = 120000;      // a cold start is slow
+constexpr int kSignInLateMs = 60000;         // for a first window that was replaced
 
 // The name of our value under Run and RunOnce. A test sets its own so it never touches the
 // real one.
@@ -253,6 +254,7 @@ SignInResult RunSignInRestore(const SignInHooks& hooks) {
     std::string progress;
     RestoreOptions options;
     options.minAppearTimeoutMs = kSignInAppearMs;
+    options.lateWaitMs = kSignInLateMs;
     options.cancel = hooks.cancel;
     options.counts = hooks.counts;
     options.progress = [&progress, &hooks](const std::string& line) {
